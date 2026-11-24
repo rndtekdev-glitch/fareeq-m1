@@ -6,3 +6,4 @@ dist/
 coverage/
 *.log
 .pgdata/
+cloudflared.exe 
