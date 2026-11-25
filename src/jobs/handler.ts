@@ -33,6 +33,7 @@ async function handleSalla(d: HandlerDeps, event: string, body: any) {
     const store = await d.repo.upsertStore(merchant);
     await d.tokens.saveFromAuthorize(store.id, body.data);
     await d.repo.audit({ storeId: store.id, actor: 'system', action: 'app.store.authorize', result: 'tokens_saved' });
+    d.log.info({ event, merchant }, 'tokens saved'); // M1 check: Build Guide v0.2 Fix 1
     return;
   }
   const store = await d.repo.getStoreByMerchant(merchant);

@@ -59,7 +59,7 @@ TEST_DATABASE_URL=postgres://fareeq:fareeq_local_only@localhost:5433/fareeq_test
 npm run typecheck
 ```
 
-Expected: **7 test files, 43 tests passed** with `TEST_DATABASE_URL` set (39 without it; the Postgres file is skipped).
+Expected: **7 test files, 44 tests passed** with `TEST_DATABASE_URL` set (40 without it; the Postgres file is skipped).
 
 ## 4. Start the app and the tunnel
 

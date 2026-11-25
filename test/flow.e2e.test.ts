@@ -1,18 +1,19 @@
 // End-to-end M1 flow with fakes: webhook in -> WhatsApp buttons -> tap -> Salla tag. No network, no DB.
 import { describe, expect, it } from 'vitest';
+import pino from 'pino';
 import { buildApp, buildServices } from '../src/app.js';
 import { MemoryRepo } from '../src/db/memoryRepo.js';
 import { InlineQueue } from '../src/queue/queue.js';
 import { DEMO, fakeFetch, json, metaSig, orderCreatedBody, PHONE, sallaSig, silentLog, testConfig } from './helpers.js';
 
-async function setup(cfgOver: Record<string, string> = {}) {
+async function setup(cfgOver: Record<string, string> = {}, logOverride?: ReturnType<typeof silentLog>) {
   const cfg = testConfig(cfgOver);
   const repo = new MemoryRepo();
   const ff = fakeFetch([
     { match: (u) => u.includes('graph.meta.test'), reply: () => json({ messages: [{ id: 'wamid.X' }] }) },
     { match: (u) => u.includes('/orders/') , reply: () => json({ status: 200, success: true }) },
   ]);
-  const log = silentLog();
+  const log = logOverride ?? silentLog();
   const svc = buildServices(cfg, repo, log, { fetchFn: ff.fn, sleep: async () => {} });
   const queue = new InlineQueue(svc.handler);
   const app = await buildApp(cfg, repo, queue, log, svc.crypto);
@@ -127,5 +128,18 @@ describe('M1 demo flow', () => {
     await t.postSalla(orderCreatedBody());
     for (const e of t.repo.events.values()) expect(e.payloadEnc).not.toContain('500000001');
     for (const f of t.repo.flows.values()) expect(f.phoneEnc).not.toContain('500000001');
+  });
+});
+
+describe('M1 live check: tokens saved', () => {
+  it('logs "tokens saved" with event + merchant only (no token values) after app.store.authorize', async () => {
+    const lines: string[] = [];
+    const log = pino({ level: 'info', base: undefined }, { write: (l: string) => { lines.push(l); } });
+    const t = await setup({}, log);
+    expect((await t.authorize()).statusCode).toBe(200);
+    const saved = lines.map((l) => JSON.parse(l)).find((o) => o.msg === 'tokens saved');
+    expect(saved).toMatchObject({ event: 'app.store.authorize', merchant: DEMO });
+    expect(lines.join('')).not.toContain('ACC');
+    expect(lines.join('')).not.toContain('REF');
   });
 });
