@@ -20,6 +20,31 @@ export interface TokenTx {
   saveTokens(storeId: number, t: TokenRow): Promise<void>;
 }
 
+export interface StaffCallListItem {
+  id: string;
+  store_id: number;
+  source: 'cod_flow' | 'expired_approval';
+  salla_order_id: string | null;
+  title: string | null;
+  total_amount: string | null; // View returns numeric as string
+  currency: string | null;
+  state: string;
+  phone_enc: string | null;
+  first_name_enc: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export interface PendingApproval {
+  id: string; // action_request id
+  store_id: number;
+  agent_id: string;
+  tool: string;
+  risk: string;
+  reason: string; // M2 mein input_enc hai, but UI ke liye hum tool aur risk dikhayenge
+  created_at: Date;
+}
+
 export interface Repo {
   /** Insert a webhook event once. Returns its id, or null if the idempotency key was already seen. */
   recordEvent(e: { source: 'salla' | 'meta'; key: string; event: string; merchantId: string | null; payloadEnc: string }): Promise<number | null>;
@@ -39,6 +64,11 @@ export interface Repo {
   getCodFlow(id: number): Promise<CodFlowRow | null>;
   /** Compare-and-set state change. Returns false if the flow was not in `from`. */
   transitionCodFlow(id: number, from: CodState, to: CodState, extra?: { waMessageId?: string; closed?: boolean }): Promise<boolean>;
-
+  /** Fetch Staff Call List view for a specific store */
+  getStaffCallList(storeId: number): Promise<StaffCallListItem[]>;
+  /** Fetch pending action requests that need merchant approval */
+  getPendingApprovals(storeId: number): Promise<PendingApproval[]>;
+  /** Update the decision (approved/rejected) for a specific approval */
+  decideApproval(storeId: number, actionRequestId: string, decision: 'approved' | 'rejected', decidedBy: string): Promise<boolean>;
   audit(e: { storeId: number | null; actor: string; action: string; target?: string; result: string }): Promise<void>;
 }
