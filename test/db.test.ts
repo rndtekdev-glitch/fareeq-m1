@@ -16,7 +16,7 @@ describe.skipIf(!url)('Postgres integration', () => {
     pool = new pg.Pool({ connectionString: url });
     await pool.query('DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;');
     await pool.query('DROP SCHEMA IF EXISTS pgboss CASCADE;');
-    expect(await migrate(pool)).toEqual(['001_init.sql']);
+    expect(appliedMigrations).toEqual(['001_init.sql', '002_plugin_core.sql']);
     expect(await migrate(pool)).toEqual([]); // second run applies nothing
   });
   afterAll(async () => { await pool.end(); });
