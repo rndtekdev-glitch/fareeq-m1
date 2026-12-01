@@ -12,6 +12,7 @@ import { WhatsAppClient } from './whatsapp/client.js';
 import { webhookRoutes } from './webhooks/routes.js';
 import type { Queue } from './queue/queue.js';
 import { createJobHandler } from './jobs/handler.js';
+import { appApiRoutes } from './api/app-api.js';
 
 export function buildServices(cfg: Config, repo: Repo, log: Logger, http: HttpOptions = {}) {
   const crypto = new FieldCrypto(cfg.FIELD_ENCRYPTION_KEY, cfg.PHONE_HASH_KEY);
@@ -31,10 +32,15 @@ export function buildServices(cfg: Config, repo: Repo, log: Logger, http: HttpOp
 
 export async function buildApp(cfg: Config, repo: Repo, queue: Queue, log: Logger, crypto: FieldCrypto) {
   const app = Fastify({ logger: false, bodyLimit: 1024 * 1024 });
+  
   app.get('/health', async () => ({ ok: true }));
+  
   await app.register(async (scope) => webhookRoutes(scope, {
     repo, queue, crypto, log, sallaWebhookSecret: cfg.SALLA_WEBHOOK_SECRET, metaAppSecret: cfg.META_APP_SECRET,
     metaVerifyToken: cfg.META_WEBHOOK_VERIFY_TOKEN, demoStoreId: cfg.DEMO_STORE_ID,
   }));
+
+  await app.register(appApiRoutes, { prefix: '/app-api/v1' });
+
   return app;
 }
