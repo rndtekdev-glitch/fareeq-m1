@@ -2,7 +2,7 @@
 import pg from 'pg';
 import { KeyedMutex } from '../lib/mutex.js';
 import type { CodState } from '../cod/stateMachine.js';
-import type { CodFlowRow, NewCodFlow, Repo, StoreRow, TokenRow, TokenTx } from './types.js';
+import type { CodFlowRow, NewCodFlow, Repo, StoreRow, TokenRow, TokenTx, StaffCallListItem, PendingApproval } from './types.js';
 
 type Q = Pick<pg.PoolClient, 'query'>;
 
@@ -25,7 +25,6 @@ async function readTokens(q: Q, storeId: number): Promise<TokenRow | null> {
 }
 
 async function writeTokens(q: Q, storeId: number, t: TokenRow) {
-  // Access AND refresh token are saved together in one statement (refresh tokens are single-use).
   await q.query(
     `INSERT INTO store_tokens (store_id, access_token_enc, refresh_token_enc, expires_at, updated_at)
      VALUES ($1,$2,$3,$4,now())
@@ -47,11 +46,13 @@ export class PgRepo implements Repo {
     );
     return r.rows[0] ? Number(r.rows[0].id) : null;
   }
+  
   async getEvent(id: number) {
     const r = await this.pool.query('SELECT id, source, event, merchant_id, payload_enc, status FROM webhook_events WHERE id=$1', [id]);
     const x = r.rows[0];
     return x ? { id: Number(x.id), source: x.source, event: x.event, merchantId: x.merchant_id, payloadEnc: x.payload_enc, status: x.status } : null;
   }
+  
   async markEvent(id: number, status: 'processed' | 'ignored' | 'failed') {
     await this.pool.query('UPDATE webhook_events SET status=$2, processed_at=now() WHERE id=$1', [id, status]);
   }
@@ -64,11 +65,13 @@ export class PgRepo implements Repo {
     const x = r.rows[0];
     return { id: Number(x.id), sallaMerchantId: x.salla_merchant_id, status: x.status };
   }
+  
   async getStoreByMerchant(m: string) {
     const r = await this.pool.query('SELECT id, salla_merchant_id, status FROM stores WHERE salla_merchant_id=$1', [m]);
     const x = r.rows[0];
     return x ? { id: Number(x.id), sallaMerchantId: x.salla_merchant_id, status: x.status } : null;
   }
+  
   async setStoreStatus(id: number, status: string) {
     await this.pool.query(
       `UPDATE stores SET status=$2, uninstalled_at = CASE WHEN $2='uninstalled' THEN now() ELSE uninstalled_at END WHERE id=$1`,
@@ -79,7 +82,6 @@ export class PgRepo implements Repo {
   saveTokens(id: number, t: TokenRow) { return writeTokens(this.pool, id, t); }
 
   async withStoreLock<T>(storeId: number, fn: (tx: TokenTx) => Promise<T>): Promise<T> {
-    // In-process mutex first (cheap), then a transaction-scoped advisory lock (works across processes).
     return this.mutex.run(`store:${storeId}`, async () => {
       const client = await this.pool.connect();
       try {
@@ -105,10 +107,12 @@ export class PgRepo implements Repo {
       [f.storeId, f.sallaOrderId, f.orderRef, f.totalAmount, f.currency, f.state, f.phoneEnc, f.phoneHash, f.firstNameEnc, f.deleteAfter]);
     return r.rows[0] ? toFlow(r.rows[0]) : null;
   }
+  
   async getCodFlow(id: number) {
     const r = await this.pool.query(`SELECT ${flowCols} FROM cod_flows WHERE id=$1`, [id]);
     return r.rows[0] ? toFlow(r.rows[0]) : null;
   }
+  
   async transitionCodFlow(id: number, from: CodState, to: CodState, extra?: { waMessageId?: string; closed?: boolean }) {
     const r = await this.pool.query(
       `UPDATE cod_flows SET state=$3, updated_at=now(),
@@ -118,6 +122,62 @@ export class PgRepo implements Repo {
       [id, from, to, extra?.waMessageId ?? null, extra?.closed ?? false]);
     return (r.rowCount ?? 0) === 1;
   }
+
+  async getStaffCallList(storeId: number): Promise<StaffCallListItem[]> {
+    const r = await this.pool.query(
+      `SELECT 
+         id, store_id, source, salla_order_id, title, total_amount, currency, 
+         state, phone_enc, first_name_enc, created_at, updated_at
+       FROM staff_call_list_view
+       WHERE store_id = $1
+       ORDER BY created_at ASC`,
+      [storeId]
+    );
+    return r.rows;
+  }
+
+  async getPendingApprovals(storeId: number): Promise<PendingApproval[]> {
+    const r = await this.pool.query(
+      `SELECT id::text as id, store_id, agent_id, tool, risk, created_at
+       FROM action_requests
+       WHERE store_id = $1 AND status = 'pending'
+       ORDER BY created_at ASC`,
+      [storeId]
+    );
+    return r.rows.map(row => ({
+      ...row,
+      store_id: Number(row.store_id),
+      reason: `Agent '${row.agent_id}' wants to run '${row.tool}'`
+    }));
+  }
+
+  async decideApproval(storeId: number, actionRequestId: string, decision: 'approved' | 'rejected', decidedBy: string): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const r = await client.query(
+        `UPDATE action_requests SET status = $1, executed_at = CASE WHEN $1 = 'approved' THEN now() ELSE executed_at END
+         WHERE id = $2 AND store_id = $3 AND status = 'pending' RETURNING id`,
+        [decision, actionRequestId, storeId]
+      );
+      if (r.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+      await client.query(
+        `INSERT INTO approvals (action_request_id, decision, decided_by) VALUES ($1, $2, $3)`,
+        [actionRequestId, decision, decidedBy]
+      );
+      await client.query('COMMIT');
+      return true;
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
   async audit(e: { storeId: number | null; actor: string; action: string; target?: string; result: string }) {
     await this.pool.query('INSERT INTO audit_log (store_id, actor, action, target, result) VALUES ($1,$2,$3,$4,$5)',
       [e.storeId, e.actor, e.action, e.target ?? null, e.result]);

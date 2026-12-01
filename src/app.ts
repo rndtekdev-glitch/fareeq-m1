@@ -1,5 +1,7 @@
 // Builds the Fastify app and the shared services. Used by api.ts, worker.ts and the tests.
 import Fastify from 'fastify';
+import fastifyStatic from '@fastify/static';
+import path from 'node:path';
 import type { Config } from './config.js';
 import type { Repo } from './db/types.js';
 import { FieldCrypto } from './lib/crypto.js';
@@ -34,13 +36,18 @@ export async function buildApp(cfg: Config, repo: Repo, queue: Queue, log: Logge
   const app = Fastify({ logger: false, bodyLimit: 1024 * 1024 });
   
   app.get('/health', async () => ({ ok: true }));
+  // Serve the Embedded Page (Merchant UI)
+  await app.register(fastifyStatic, {
+    root: path.join(process.cwd(), 'public'),
+    prefix: '/', 
+  });
   
   await app.register(async (scope) => webhookRoutes(scope, {
     repo, queue, crypto, log, sallaWebhookSecret: cfg.SALLA_WEBHOOK_SECRET, metaAppSecret: cfg.META_APP_SECRET,
     metaVerifyToken: cfg.META_WEBHOOK_VERIFY_TOKEN, demoStoreId: cfg.DEMO_STORE_ID,
   }));
 
-  await app.register(appApiRoutes, { prefix: '/app-api/v1' });
+  await app.register(async (scope) => appApiRoutes(scope, repo), { prefix: '/app-api/v1' });
 
   return app;
 }
