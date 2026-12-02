@@ -28,7 +28,7 @@ export function buildServices(cfg: Config, repo: Repo, log: Logger, http: HttpOp
     repo, crypto, salla, wa, log, confirmedTag: cfg.COD_CONFIRMED_TAG, cancelRequestedTag: cfg.COD_CANCEL_REQUESTED_TAG,
     confirmedStatusSlug: cfg.COD_CONFIRMED_STATUS_SLUG,
   });
-  const handler = createJobHandler({ repo, crypto, cod, tokens, log, demoStoreId: cfg.DEMO_STORE_ID });
+const handler = createJobHandler({ repo, crypto, cod, tokens, wa, log, demoStoreId: cfg.DEMO_STORE_ID });
   return { crypto, tokens, salla, wa, cod, handler };
 }
 

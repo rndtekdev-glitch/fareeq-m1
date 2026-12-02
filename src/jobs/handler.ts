@@ -1,13 +1,17 @@
 // Worker job handler: loads the stored (encrypted) event and routes it.
+import { transcribeAudio } from '../lib/stt.js';
 import type { Repo } from '../db/types.js';
 import type { FieldCrypto } from '../lib/crypto.js';
 import { fieldNames, type Logger } from '../logger.js';
 import type { CodService } from '../cod/service.js';
 import type { TokenManager } from '../salla/tokens.js';
-import { readButtonReplies } from '../whatsapp/client.js';
+import type { WhatsAppClient } from '../whatsapp/client.js';
+import { readButtonReplies, readAudioMessages } from '../whatsapp/client.js';
 import type { JobHandler } from '../queue/queue.js';
 
-export interface HandlerDeps { repo: Repo; crypto: FieldCrypto; cod: CodService; tokens: TokenManager; log: Logger; demoStoreId: string }
+export interface HandlerDeps { 
+  repo: Repo; crypto: FieldCrypto; cod: CodService; tokens: TokenManager; wa: WhatsAppClient; log: Logger; demoStoreId: string 
+}
 
 export function createJobHandler(d: HandlerDeps): JobHandler {
   return async (name, { eventId }) => {
@@ -33,13 +37,13 @@ async function handleSalla(d: HandlerDeps, event: string, body: any) {
     const store = await d.repo.upsertStore(merchant);
     await d.tokens.saveFromAuthorize(store.id, body.data);
     await d.repo.audit({ storeId: store.id, actor: 'system', action: 'app.store.authorize', result: 'tokens_saved' });
-    d.log.info({ event, merchant }, 'tokens saved'); // M1 check: Build Guide v0.2 Fix 1
+    d.log.info({ event, merchant }, 'tokens saved');
     return;
   }
   const store = await d.repo.getStoreByMerchant(merchant);
   if (!store) { d.log.warn({ event }, 'event for unknown store (authorize not received yet)'); return; }
   if (event === 'app.uninstalled') {
-    await d.repo.setStoreStatus(store.id, 'uninstalled'); // data deletion job comes in M4
+    await d.repo.setStoreStatus(store.id, 'uninstalled');
     await d.repo.audit({ storeId: store.id, actor: 'system', action: 'app.uninstalled', result: 'store_marked' });
     return;
   }
@@ -51,8 +55,33 @@ async function handleSalla(d: HandlerDeps, event: string, body: any) {
 }
 
 async function handleMeta(d: HandlerDeps, body: any) {
+  // 1. Handle Button Replies (M1 COD Flow)
   for (const reply of readButtonReplies(body)) {
     const result = await d.cod.onButtonReply(reply);
     d.log.info({ result }, 'button reply handled');
+  }
+
+  // 2. Handle Audio Messages (M4 Voice Assistant)
+  for (const audio of readAudioMessages(body)) {
+    try {
+      d.log.info({ from: audio.from }, 'audio message received, downloading...');
+      const buffer = await d.wa.downloadMedia(audio.audioId);
+      
+      d.log.info({ from: audio.from, size: buffer.length }, 'audio downloaded, transcribing with Groq...');
+      
+      // Actual Speech-to-Text (Groq)
+      const transcribedText = await transcribeAudio(buffer);
+      
+      d.log.info({ from: audio.from, transcribedText }, 'transcription successful');
+      
+      // Reply back to the merchant showing them what we heard
+      const replyMsg = `مرحباً، استلمت رسالتك الصوتية.\n\nالنص الذي سمعته:\n"${transcribedText}"\n\n(سيتم تنفيذ أوامر الصوت في التحديث القادم)`;
+      await d.wa.sendText(audio.from, replyMsg);
+      
+      d.log.info({ from: audio.from }, 'audio reply sent');
+    } catch (err: any) {
+      d.log.error({ error: err.message }, 'failed to process audio');
+      await d.wa.sendText(audio.from, 'عذراً، حدث خطأ أثناء معالجة رسالتك الصوتية.'); 
+    }
   }
 }

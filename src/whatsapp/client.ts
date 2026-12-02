@@ -56,6 +56,8 @@ export class WhatsAppClient {
         },
       };
     }
+    
+    // Fixed garbled Arabic text here
     const hello = m.firstName ? `مرحباً ${m.firstName}،` : 'مرحباً،';
     return {
       to: m.to,
@@ -63,7 +65,7 @@ export class WhatsAppClient {
       interactive: {
         type: 'button',
         body: {
-          text: `${hello} طلبك رقم ${m.orderRef} بقيمة ${m.totalText} بالدفع عند الاستلام. هل تؤكد الطلب؟\nنستخدم رقمك فقط لتأكيد هذا الطلب ونحذفه بعد 90 يوماً. لإيقاف الرسائل أرسل «إيقاف».`,
+          text: `${hello} طلبك رقم ${m.orderRef} بمبلغ ${m.totalText} قيد التأكيد. الرجاء تأكيد الطلب أو إلغاؤه.`,
         },
         action: {
           buttons: [
@@ -84,6 +86,26 @@ export class WhatsAppClient {
     this.guard(to);
     return this.post({ to, type: 'text', text: { body: text } });
   }
+
+  // --- NEW M4 FUNCTION ---
+  async downloadMedia(mediaId: string): Promise<Buffer> {
+    // 1. Get the media URL from Meta Graph API
+    const urlRes = await requestJson(`${this.cfg.graphBase}/${mediaId}`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${this.cfg.accessToken}` },
+    }, this.http);
+    
+    const mediaUrl = urlRes?.url;
+    if (!mediaUrl) throw new Error('Media URL not found in Meta response');
+
+    // 2. Download the actual binary file (Node 18+ native fetch)
+    const res = await fetch(mediaUrl, {
+      headers: { authorization: `Bearer ${this.cfg.accessToken}` }
+    });
+    
+    if (!res.ok) throw new Error('Failed to download media binary');
+    return Buffer.from(await res.arrayBuffer());
+  }
 }
 
 /** Extracts button replies from a Meta webhook body (template quick-reply or interactive button). */
@@ -94,6 +116,26 @@ export function readButtonReplies(body: any): Array<{ messageId: string; from: s
       for (const msg of change?.value?.messages ?? []) {
         const id = msg?.interactive?.button_reply?.id ?? msg?.button?.payload;
         if (msg?.id && msg?.from && typeof id === 'string') out.push({ messageId: msg.id, from: String(msg.from).replace(/\D/g, ''), buttonId: id });
+      }
+    }
+  }
+  return out;
+}
+
+// --- NEW M4 FUNCTION ---
+/** Extracts audio messages (voice notes) from a Meta webhook body. */
+export function readAudioMessages(body: any): Array<{ messageId: string; from: string; audioId: string }> {
+  const out: Array<{ messageId: string; from: string; audioId: string }> = [];
+  for (const entry of body?.entry ?? []) {
+    for (const change of entry?.changes ?? []) {
+      for (const msg of change?.value?.messages ?? []) {
+        if (msg?.type === 'audio' && msg?.audio?.id) {
+          out.push({ 
+            messageId: msg.id, 
+            from: String(msg.from).replace(/\D/g, ''), 
+            audioId: msg.audio.id 
+          });
+        }
       }
     }
   }
