@@ -1,4 +1,5 @@
 // Worker job handler: loads the stored (encrypted) event and routes it.
+import { parseIntent } from '../lib/intent.js';
 import { transcribeAudio } from '../lib/stt.js';
 import type { Repo } from '../db/types.js';
 import type { FieldCrypto } from '../lib/crypto.js';
@@ -69,16 +70,28 @@ async function handleMeta(d: HandlerDeps, body: any) {
       
       d.log.info({ from: audio.from, size: buffer.length }, 'audio downloaded, transcribing with Groq...');
       
-      // Actual Speech-to-Text (Groq)
+      // Actual Speech-to-Text (Groq Whisper)
       const transcribedText = await transcribeAudio(buffer);
-      
       d.log.info({ from: audio.from, transcribedText }, 'transcription successful');
       
-      // Reply back to the merchant showing them what we heard
-      const replyMsg = `مرحباً، استلمت رسالتك الصوتية.\n\nالنص الذي سمعته:\n"${transcribedText}"\n\n(سيتم تنفيذ أوامر الصوت في التحديث القادم)`;
-      await d.wa.sendText(audio.from, replyMsg);
+      // Parse Intent (Groq Llama 3)
+      const intentData = await parseIntent(transcribedText);
+      d.log.info({ from: audio.from, intent: intentData.intent, confidence: intentData.confidence }, 'intent parsed');
       
+      // Create Reply based on Intent
+      let replyMsg = `مرحباً، استلمت رسالتك الصوتية:\n"${transcribedText}"\n\n`;
+      
+      if (intentData.intent === 'sales_today') {
+        replyMsg += `📊 مبيعات اليوم: 1,500 ريال (بيانات تجريبية)\nToday's Sales: 1,500 SAR (Mock Data)`;
+      } else if (intentData.intent === 'pending_orders') {
+        replyMsg += `📦 لديك 5 طلبات بحاجة للتأكيد (بيانات تجريبية).\nYou have 5 pending orders (Mock Data).`;
+      } else {
+        replyMsg += `عذراً، لم أفهم طلبك. جرب أن تسأل عن "المبيعات" أو "الطلبات المعلقة".\nSorry, I didn't understand. Try asking about "sales" or "pending orders".`;
+      }
+      
+      await d.wa.sendText(audio.from, replyMsg);
       d.log.info({ from: audio.from }, 'audio reply sent');
+      
     } catch (err: any) {
       d.log.error({ error: err.message }, 'failed to process audio');
       await d.wa.sendText(audio.from, 'عذراً، حدث خطأ أثناء معالجة رسالتك الصوتية.'); 
