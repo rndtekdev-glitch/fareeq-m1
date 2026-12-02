@@ -35,6 +35,13 @@ export interface StaffCallListItem {
   updated_at: Date;
 }
 
+export interface StoreAgent {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+}
+
 export interface PendingApproval {
   id: string; // action_request id
   store_id: number;
@@ -66,6 +73,8 @@ export interface Repo {
   transitionCodFlow(id: number, from: CodState, to: CodState, extra?: { waMessageId?: string; closed?: boolean }): Promise<boolean>;
   /** Fetch Staff Call List view for a specific store */
   getStaffCallList(storeId: number): Promise<StaffCallListItem[]>;
+  getStoreAgents(storeId: number): Promise<StoreAgent[]>;
+  toggleStoreAgent(storeId: number, agentId: string, enabled: boolean): Promise<boolean>;
   /** Fetch pending action requests that need merchant approval */
   getPendingApprovals(storeId: number): Promise<PendingApproval[]>;
   /** Update the decision (approved/rejected) for a specific approval */

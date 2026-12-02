@@ -2,7 +2,7 @@
 import pg from 'pg';
 import { KeyedMutex } from '../lib/mutex.js';
 import type { CodState } from '../cod/stateMachine.js';
-import type { CodFlowRow, NewCodFlow, Repo, StoreRow, TokenRow, TokenTx, StaffCallListItem, PendingApproval } from './types.js';
+import type { CodFlowRow, NewCodFlow, Repo, StoreRow, TokenRow, TokenTx, StaffCallListItem, PendingApproval, StoreAgent } from './types.js';
 
 type Q = Pick<pg.PoolClient, 'query'>;
 
@@ -175,6 +175,42 @@ export class PgRepo implements Repo {
       throw e;
     } finally {
       client.release();
+    }
+  }
+  async getStoreAgents(storeId: number): Promise<StoreAgent[]> {
+    // 1. Fetch all enabled/disabled overrides for this store
+    const r = await this.pool.query(
+      `SELECT agent_id as id, enabled FROM store_agents WHERE store_id = $1`,
+      [storeId]
+    );
+    const overrides = new Map(r.rows.map(row => [row.id, row.enabled]));
+
+    // 2. In a real app, you would fetch available templates from the database or code.
+    // For now, we mock the list here, merging with the overrides.
+    const availableAgents = [
+      { id: 'r1-cod-confirmation', name: 'COD Confirmation Agent', description: 'Confirms Cash on Delivery orders via WhatsApp' },
+      { id: 'l1-thank-you', name: 'Post-Delivery Thank You', description: 'Sends a WhatsApp thank you message when an order is delivered.' },
+      { id: 'l1-low-stock', name: 'Low Stock Alert', description: 'Notifies the merchant when a product stock falls below 5.' }
+    ];
+
+    return availableAgents.map(agent => ({
+      ...agent,
+      enabled: overrides.has(agent.id) ? overrides.get(agent.id) : (agent.id === 'r1-cod-confirmation') // R1 is ON by default
+    }));
+  }
+
+  async toggleStoreAgent(storeId: number, agentId: string, enabled: boolean): Promise<boolean> {
+    try {
+      await this.pool.query(
+        `INSERT INTO store_agents (store_id, agent_id, agent_version, enabled) 
+         VALUES ($1, $2, '1.0.0', $3)
+         ON CONFLICT (store_id, agent_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`,
+        [storeId, agentId, enabled]
+      );
+      return true;
+    } catch (e) {
+      console.error('Failed to toggle agent:', e);
+      return false;
     }
   }
 

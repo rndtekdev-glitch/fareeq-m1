@@ -2,7 +2,7 @@
 import pg from 'pg';
 import { KeyedMutex } from '../lib/mutex.js';
 import type { CodState } from '../cod/stateMachine.js';
-import type { CodFlowRow, NewCodFlow, Repo, StoreRow, TokenRow, TokenTx, StaffCallListItem, PendingApproval } from './types.js';
+import type { CodFlowRow, NewCodFlow, Repo, StoreRow, TokenRow, TokenTx, StaffCallListItem, PendingApproval, StoreAgent } from './types.js';
 
 type Q = Pick<pg.PoolClient, 'query'>;
 
@@ -46,11 +46,13 @@ export class PgRepo implements Repo {
     );
     return r.rows[0] ? Number(r.rows[0].id) : null;
   }
+  
   async getEvent(id: number) {
     const r = await this.pool.query('SELECT id, source, event, merchant_id, payload_enc, status FROM webhook_events WHERE id=$1', [id]);
     const x = r.rows[0];
     return x ? { id: Number(x.id), source: x.source, event: x.event, merchantId: x.merchant_id, payloadEnc: x.payload_enc, status: x.status } : null;
   }
+  
   async markEvent(id: number, status: 'processed' | 'ignored' | 'failed') {
     await this.pool.query('UPDATE webhook_events SET status=$2, processed_at=now() WHERE id=$1', [id, status]);
   }
@@ -63,11 +65,13 @@ export class PgRepo implements Repo {
     const x = r.rows[0];
     return { id: Number(x.id), sallaMerchantId: x.salla_merchant_id, status: x.status };
   }
+  
   async getStoreByMerchant(m: string) {
     const r = await this.pool.query('SELECT id, salla_merchant_id, status FROM stores WHERE salla_merchant_id=$1', [m]);
     const x = r.rows[0];
     return x ? { id: Number(x.id), sallaMerchantId: x.salla_merchant_id, status: x.status } : null;
   }
+  
   async setStoreStatus(id: number, status: string) {
     await this.pool.query(
       `UPDATE stores SET status=$2, uninstalled_at = CASE WHEN $2='uninstalled' THEN now() ELSE uninstalled_at END WHERE id=$1`,
@@ -103,10 +107,12 @@ export class PgRepo implements Repo {
       [f.storeId, f.sallaOrderId, f.orderRef, f.totalAmount, f.currency, f.state, f.phoneEnc, f.phoneHash, f.firstNameEnc, f.deleteAfter]);
     return r.rows[0] ? toFlow(r.rows[0]) : null;
   }
+  
   async getCodFlow(id: number) {
     const r = await this.pool.query(`SELECT ${flowCols} FROM cod_flows WHERE id=$1`, [id]);
     return r.rows[0] ? toFlow(r.rows[0]) : null;
   }
+  
   async transitionCodFlow(id: number, from: CodState, to: CodState, extra?: { waMessageId?: string; closed?: boolean }) {
     const r = await this.pool.query(
       `UPDATE cod_flows SET state=$3, updated_at=now(),
@@ -169,6 +175,40 @@ export class PgRepo implements Repo {
       throw e;
     } finally {
       client.release();
+    }
+  }
+
+  async getStoreAgents(storeId: number): Promise<StoreAgent[]> {
+    const r = await this.pool.query(
+      `SELECT agent_id as id, enabled FROM store_agents WHERE store_id = $1`,
+      [storeId]
+    );
+    const overrides = new Map(r.rows.map(row => [row.id, row.enabled]));
+
+    const availableAgents = [
+      { id: 'r1-cod-confirmation', name: 'COD Confirmation Agent', description: 'Confirms Cash on Delivery orders via WhatsApp' },
+      { id: 'l1-thank-you', name: 'Post-Delivery Thank You', description: 'Sends a WhatsApp thank you message when an order is delivered.' },
+      { id: 'l1-low-stock', name: 'Low Stock Alert', description: 'Notifies the merchant when a product stock falls below 5.' }
+    ];
+
+    return availableAgents.map(agent => ({
+      ...agent,
+      enabled: overrides.has(agent.id) ? overrides.get(agent.id) : (agent.id === 'r1-cod-confirmation') // R1 is ON by default
+    }));
+  }
+
+  async toggleStoreAgent(storeId: number, agentId: string, enabled: boolean): Promise<boolean> {
+    try {
+      await this.pool.query(
+        `INSERT INTO store_agents (store_id, agent_id, agent_version, enabled) 
+         VALUES ($1, $2, '1.0.0', $3)
+         ON CONFLICT (store_id, agent_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`,
+        [storeId, agentId, enabled]
+      );
+      return true;
+    } catch (e) {
+      console.error('Failed to toggle agent:', e);
+      return false;
     }
   }
 
