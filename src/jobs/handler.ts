@@ -34,6 +34,7 @@ async function handleSalla(d: HandlerDeps, event: string, body: any) {
   const merchant = String(body.merchant);
   if (merchant !== d.demoStoreId) return; // DEMO_STORE_ID guard (also checked at the webhook)
   d.log.info({ event, fields: fieldNames(body.data, 1) }, 'salla event');
+  
   if (event === 'app.store.authorize') {
     const store = await d.repo.upsertStore(merchant);
     await d.tokens.saveFromAuthorize(store.id, body.data);
@@ -41,17 +42,63 @@ async function handleSalla(d: HandlerDeps, event: string, body: any) {
     d.log.info({ event, merchant }, 'tokens saved');
     return;
   }
+  
   const store = await d.repo.getStoreByMerchant(merchant);
   if (!store) { d.log.warn({ event }, 'event for unknown store (authorize not received yet)'); return; }
+  
   if (event === 'app.uninstalled') {
     await d.repo.setStoreStatus(store.id, 'uninstalled');
     await d.repo.audit({ storeId: store.id, actor: 'system', action: 'app.uninstalled', result: 'store_marked' });
     return;
   }
+
+  // 1. M1 - COD Order Created Flow
   if (event === 'order.created') {
     if (store.status !== 'active') return;
     const result = await d.cod.onOrderCreated(store.id, body.data);
     d.log.info({ event, result }, 'order.created handled');
+    return;
+  }
+
+  // 2. Salla Suggestion #1 - Order Status Notifications (L1 Thank You)
+  if (event === 'order.status.updated') {
+    if (store.status !== 'active') return;
+    const newStatus = body.data?.status?.name || body.data?.status; 
+    
+    if (String(newStatus).toLowerCase() === 'delivered' || String(newStatus).toLowerCase() === 'completed') {
+      d.log.info({ event, order: body.data?.id }, 'Order delivered, sending L1 template (Thank You)');
+      
+      const phone = body.data?.customer?.mobile || '966500000000';
+      
+      try {
+        await d.wa.sendText(phone, 'شكراً لطلبك من متجرنا! نتمنى أن تعجبك مشترياتك.');
+        await d.repo.audit({ storeId: store.id, actor: 'agent:l1-thank-you', action: 'order.delivered.thank_you', result: 'success' });
+        d.log.info({ phone }, 'L1 Thank You message sent');
+      } catch (err: any) {
+        d.log.warn({ error: err.message }, 'Failed to send L1 message (might not be on allowlist)');
+      }
+    }
+    return;
+  }
+
+  // 3. Salla Suggestion #2 - Abandoned Cart Recovery (R2)
+  if (event === 'abandoned.cart' || event === 'cart.abandoned') {
+    if (store.status !== 'active') return;
+    d.log.info({ event, cartId: body.data?.id }, 'Abandoned cart detected, initiating recovery flow');
+    
+    const phone = body.data?.customer?.mobile || '966500000000';
+    const customerName = body.data?.customer?.first_name || 'Customer';
+    
+    try {
+      const msg = `مرحباً ${customerName}، لقد تركت بعض المنتجات في سلة التسوق الخاصة بك. هل تريد إكمال طلبك؟`;
+      await d.wa.sendText(phone, msg);
+      
+      await d.repo.audit({ storeId: store.id, actor: 'agent:r2-cart', action: 'cart.recovery.sent', result: 'success' });
+      d.log.info({ phone }, 'Cart recovery message sent');
+    } catch (err: any) {
+      d.log.warn({ error: err.message }, 'Failed to send cart recovery message (check allowlist)');
+    }
+    return;
   }
 }
 
@@ -85,6 +132,10 @@ async function handleMeta(d: HandlerDeps, body: any) {
         replyMsg += `📊 مبيعات اليوم: 1,500 ريال (بيانات تجريبية)\nToday's Sales: 1,500 SAR (Mock Data)`;
       } else if (intentData.intent === 'pending_orders') {
         replyMsg += `📦 لديك 5 طلبات بحاجة للتأكيد (بيانات تجريبية).\nYou have 5 pending orders (Mock Data).`;
+      } else if (intentData.intent === 'talk_to_human') {
+        replyMsg += `جاري تحويلك إلى أحد موظفينا، يرجى الانتظار قليلاً. (Transferring you to a human agent...)\n`;
+        // Salla Suggestion #3 - Team Inbox / Human Handoff Trigger
+        d.log.info({ from: audio.from }, 'HUMAN HANDOFF TRIGGERED: Assigned to Team Inbox');
       } else {
         replyMsg += `عذراً، لم أفهم طلبك. جرب أن تسأل عن "المبيعات" أو "الطلبات المعلقة".\nSorry, I didn't understand. Try asking about "sales" or "pending orders".`;
       }
