@@ -19,7 +19,8 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps) {
   // Keep the body as raw bytes in this plugin so signatures are checked on the exact bytes received.
   app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
 
-  app.post('/webhooks/salla', async (req, reply) => {
+  // Changed to singular /webhook/salla
+  app.post('/webhook/salla', async (req, reply) => {
     const raw = req.body as Buffer;
     if (!Buffer.isBuffer(raw) || !verifySallaSignature(raw, header(req.headers['x-salla-signature']), d.sallaWebhookSecret, header(req.headers['x-salla-security-strategy']))) {
       d.log.warn({ route: 'salla' }, 'rejected: bad signature');
@@ -41,14 +42,16 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps) {
     return reply.code(200).send({ ok: true });
   });
 
+  // Changed to singular /webhook/meta
   // Meta webhook verification handshake.
-  app.get('/webhooks/meta', async (req, reply) => {
+  app.get('/webhook/meta', async (req, reply) => {
     const q = req.query as Record<string, string>;
     if (q['hub.mode'] === 'subscribe' && q['hub.verify_token'] === d.metaVerifyToken) return reply.code(200).type('text/plain').send(q['hub.challenge'] ?? '');
     return reply.code(403).send();
   });
 
-  app.post('/webhooks/meta', async (req, reply) => {
+  // Changed to singular /webhook/meta
+  app.post('/webhook/meta', async (req, reply) => {
     const raw = req.body as Buffer;
     if (!Buffer.isBuffer(raw) || !verifyMetaSignature(raw, header(req.headers['x-hub-signature-256']), d.metaAppSecret)) {
       d.log.warn({ route: 'meta' }, 'rejected: bad signature');
