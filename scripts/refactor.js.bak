@@ -1,0 +1,53 @@
+const fs = require('fs/promises');
+const path = require('path');
+
+async function refactorFile(filePath) {
+    try {
+        console.log(`\n⏳ Reading file: ${filePath}...`);
+        const code = await fs.readFile(filePath, 'utf-8');
+        
+        console.log(`🧠 Sending to Local AI (Qwen 7B). Please wait, this may take a minute...`);
+        
+        const prompt = `Act as a Senior TypeScript Engineer. Refactor the following code to be highly professional, clean, and modular. 
+Remove redundant or obvious comments. KEEP essential security comments in professional English. 
+Add professional JSDoc comments to exported functions. Ensure strict TypeScript typing.
+IMPORTANT: Return ONLY the raw TypeScript code. Do NOT wrap it in markdown backticks (\`\`\`). Do NOT add any explanations.
+Here is the code:\n\n${code}`;
+
+        const response = await fetch('http://localhost:11434/api/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: 'qwen2.5-coder:7b',
+                prompt: prompt,
+                stream: false
+            })
+        });
+
+        if (!response.ok) throw new Error(`Ollama Error: ${response.statusText}`);
+        
+        const data = await response.json();
+        let refactoredCode = data.response;
+
+        // Clean up if AI accidentally adds markdown backticks
+        refactoredCode = refactoredCode.replace(/^```(typescript|ts)?\n/, '').replace(/\n```$/, '');
+
+        const newFilePath = filePath.replace('.ts', '.refactored.ts');
+        await fs.writeFile(newFilePath, refactoredCode, 'utf-8');
+        
+        console.log(`✅ Success! Refactored code saved to: ${newFilePath}`);
+        console.log(`⚠️ Please compare the original and refactored file before replacing.`);
+
+    } catch (error) {
+        console.error(`❌ Error:`, error.message);
+        console.log("Make sure Ollama is running in the background.");
+    }
+}
+
+const targetFile = process.argv[2];
+if (!targetFile) {
+    console.log("❌ Please provide a file path. Example: node scripts/refactor.js src/core/policy.ts");
+    process.exit(1);
+}
+
+refactorFile(targetFile);

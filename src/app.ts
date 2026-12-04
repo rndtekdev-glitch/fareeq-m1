@@ -28,7 +28,7 @@ export function buildServices(cfg: Config, repo: Repo, log: Logger, http: HttpOp
     repo, crypto, salla, wa, log, confirmedTag: cfg.COD_CONFIRMED_TAG, cancelRequestedTag: cfg.COD_CANCEL_REQUESTED_TAG,
     confirmedStatusSlug: cfg.COD_CONFIRMED_STATUS_SLUG,
   });
-const handler = createJobHandler({ repo, crypto, cod, tokens, wa, log, demoStoreId: cfg.DEMO_STORE_ID });
+  const handler = createJobHandler({ repo, crypto, cod, tokens, wa, log, demoStoreId: cfg.DEMO_STORE_ID });
   return { crypto, tokens, salla, wa, cod, handler };
 }
 
@@ -36,18 +36,22 @@ export async function buildApp(cfg: Config, repo: Repo, queue: Queue, log: Logge
   const app = Fastify({ logger: false, bodyLimit: 1024 * 1024 });
   
   app.get('/health', async () => ({ ok: true }));
-  // Serve the Embedded Page (Merchant UI)
-  await app.register(fastifyStatic, {
-    root: path.join(process.cwd(), 'public'),
-    prefix: '/', 
-  });
-  
+
+  // 1. Register Webhooks FIRST (so static file handler doesn't catch the GET request)
   await app.register(async (scope) => webhookRoutes(scope, {
     repo, queue, crypto, log, sallaWebhookSecret: cfg.SALLA_WEBHOOK_SECRET, metaAppSecret: cfg.META_APP_SECRET,
     metaVerifyToken: cfg.META_WEBHOOK_VERIFY_TOKEN, demoStoreId: cfg.DEMO_STORE_ID,
   }));
 
+  // 2. Register App API Routes
   await app.register(async (scope) => appApiRoutes(scope, repo), { prefix: '/app-api/v1' });
+
+  // 3. Register Static Files LAST (for Merchant UI)
+  // Serving the Embedded Page (Merchant UI)
+  await app.register(fastifyStatic, {
+    root: path.join(process.cwd(), 'public'),
+    prefix: '/', 
+  });
 
   return app;
 }
