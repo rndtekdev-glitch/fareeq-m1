@@ -1,14 +1,12 @@
-// Reads and checks all settings from environment variables (.env in development).
-// The app refuses to start if a required value is missing or a safety rule is broken.
 import 'dotenv/config';
 import { z } from 'zod';
 
 const b64Key32 = z
   .string()
   .min(1)
-  .refine((v) => Buffer.from(v, 'base64').length === 32, 'must be 32 bytes, base64');
+  .refine((v: string): boolean => Buffer.from(v, 'base64').length === 32, 'must be 32 bytes, base64');
 
-const schema = z.object({
+const envSchema = z.object({
   APP_MODE: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(3000),
   LOG_LEVEL: z.string().default('info'),
@@ -38,24 +36,36 @@ const schema = z.object({
   WA_COD_TEMPLATE_LANG: z.string().default('ar'),
 });
 
-export type Config = z.infer<typeof schema> & { allowlist: Set<string> };
+/** Validated application runtime configuration including the parsed WhatsApp allowlist. */
+export type Config = z.infer<typeof envSchema> & { allowlist: Set<string> };
 
+/**
+ * Loads and validates environment variables at startup, enforcing R1 safety invariants.
+ * Never includes secret values in validation error messages (only variable names).
+ *
+ * @param env - Environment key-value map (defaults to `process.env`).
+ * @returns Validated {@link Config} object.
+ * @throws {Error} When required variables are missing/invalid or `APP_MODE=production` in R1.
+ */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const parsed = schema.safeParse(env);
+  const parsed = envSchema.safeParse(env);
   if (!parsed.success) {
-    // Print only the NAMES of the bad settings, never their values.
-    const names = parsed.error.issues.map((i) => i.path.join('.')).join(', ');
+    // Security: report only setting NAMES, never raw values.
+    const names = parsed.error.issues.map((issue) => issue.path.join('.')).join(', ');
     throw new Error(`Invalid or missing settings: ${names}. See .env.example.`);
   }
+
   const cfg = parsed.data;
-  // STOP: R1 must never run against live stores. Go-live needs CEO approval and a code change.
+  // STOP guard: R1 must never run against live production stores.
   if (cfg.APP_MODE === 'production') {
     throw new Error('APP_MODE=production is disabled in R1 (demo store only).');
   }
+
   const allowlist = new Set(
     cfg.WA_TEST_RECIPIENT_ALLOWLIST.split(',')
-      .map((s) => s.replace(/\D/g, ''))
+      .map((entry: string): string => entry.replace(/\D/g, ''))
       .filter(Boolean),
   );
+
   return { ...cfg, allowlist };
 }

@@ -1,151 +1,309 @@
-// Worker job handler: loads the stored (encrypted) event and routes it.
-import { parseIntent } from '../lib/intent.js';
-import { transcribeAudio } from '../lib/stt.js';
+import type { CodService } from '../cod/service.js';
 import type { Repo } from '../db/types.js';
 import type { FieldCrypto } from '../lib/crypto.js';
+import { parseIntent } from '../lib/intent.js';
+import { transcribeAudio } from '../lib/stt.js';
 import { fieldNames, type Logger } from '../logger.js';
-import type { CodService } from '../cod/service.js';
+import type { JobData, JobHandler, JobName } from '../queue/queue.js';
 import type { TokenManager } from '../salla/tokens.js';
-import type { WhatsAppClient } from '../whatsapp/client.js';
-import { readButtonReplies, readAudioMessages } from '../whatsapp/client.js';
-import type { JobHandler } from '../queue/queue.js';
+import {
+  readAudioMessages,
+  readButtonReplies,
+  type WhatsAppClient,
+} from '../whatsapp/client.js';
 
-export interface HandlerDeps { 
-  repo: Repo; crypto: FieldCrypto; cod: CodService; tokens: TokenManager; wa: WhatsAppClient; log: Logger; demoStoreId: string 
+const DEFAULT_FALLBACK_PHONE = '966500000000';
+
+/** Dependencies injected into {@link createJobHandler}. */
+export interface HandlerDeps {
+  repo: Repo;
+  crypto: FieldCrypto;
+  cod: CodService;
+  tokens: TokenManager;
+  wa: WhatsAppClient;
+  log: Logger;
+  demoStoreId: string;
 }
 
+interface SallaAuthorizeData {
+  access_token: string;
+  refresh_token: string;
+  expires: number | string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isAuthorizeData(value: unknown): value is SallaAuthorizeData {
+  if (!isRecord(value)) {
+    return false;
+  }
+  return (
+    typeof value.access_token === 'string' &&
+    typeof value.refresh_token === 'string' &&
+    (typeof value.expires === 'number' || typeof value.expires === 'string')
+  );
+}
+
+function readOrderStatusName(data: unknown): string {
+  if (!isRecord(data)) {
+    return '';
+  }
+  const status = data.status;
+  if (isRecord(status) && typeof status.name === 'string') {
+    return status.name;
+  }
+  if (typeof status === 'string') {
+    return status;
+  }
+  return '';
+}
+
+function readCustomerMobile(data: unknown): string {
+  if (!isRecord(data) || !isRecord(data.customer)) {
+    return DEFAULT_FALLBACK_PHONE;
+  }
+  const mobile = data.customer.mobile;
+  return typeof mobile === 'string' && mobile.length > 0 ? mobile : DEFAULT_FALLBACK_PHONE;
+}
+
+function readCustomerFirstName(data: unknown): string {
+  if (!isRecord(data) || !isRecord(data.customer)) {
+    return 'Customer';
+  }
+  const firstName = data.customer.first_name;
+  return typeof firstName === 'string' && firstName.length > 0 ? firstName : 'Customer';
+}
+
+function readOptionalId(data: unknown): string | number | undefined {
+  if (!isRecord(data)) {
+    return undefined;
+  }
+  return typeof data.id === 'string' || typeof data.id === 'number' ? data.id : undefined;
+}
+
+/**
+ * Creates the background worker job handler for queued Salla and Meta webhook events.
+ * Decrypts stored webhook payloads, enforces the `demoStoreId` isolation guard,
+ * and marks processed events idempotently.
+ *
+ * @param d - Service and repository dependencies.
+ * @returns Async {@link JobHandler} compatible with `pg-boss` and `InlineQueue`.
+ */
 export function createJobHandler(d: HandlerDeps): JobHandler {
-  return async (name, { eventId }) => {
+  return async (name: JobName, { eventId }: JobData): Promise<void> => {
     const ev = await d.repo.getEvent(eventId);
-    if (!ev || ev.status !== 'received') return; // already done (idempotent)
-    const body = JSON.parse(d.crypto.decrypt(ev.payloadEnc));
+    if (!ev || ev.status !== 'received') {
+      return;
+    }
+
     try {
-      if (name === 'salla.event') await handleSalla(d, ev.event, body);
-      else await handleMeta(d, body);
+      const body: unknown = JSON.parse(d.crypto.decrypt(ev.payloadEnc));
+      if (name === 'salla.event') {
+        await handleSalla(d, ev.event, body);
+      } else {
+        await handleMeta(d, body);
+      }
       await d.repo.markEvent(eventId, 'processed');
-    } catch (err) {
-      d.log.error({ eventId, event: ev.event, error: (err as Error).message }, 'job failed');
-      throw err; // pg-boss retries with back-off
+    } catch (err: unknown) {
+      d.log.error(
+        {
+          eventId,
+          event: ev.event,
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        },
+        'job failed',
+      );
+      throw err;
     }
   };
 }
 
-async function handleSalla(d: HandlerDeps, event: string, body: any) {
-  const merchant = String(body.merchant);
-  if (merchant !== d.demoStoreId) return; // DEMO_STORE_ID guard (also checked at the webhook)
-  d.log.info({ event, fields: fieldNames(body.data, 1) }, 'salla event');
-  
-  if (event === 'app.store.authorize') {
-    const store = await d.repo.upsertStore(merchant);
-    await d.tokens.saveFromAuthorize(store.id, body.data);
-    await d.repo.audit({ storeId: store.id, actor: 'system', action: 'app.store.authorize', result: 'tokens_saved' });
-    d.log.info({ event, merchant }, 'tokens saved');
-    return;
-  }
-  
-  const store = await d.repo.getStoreByMerchant(merchant);
-  if (!store) { d.log.warn({ event }, 'event for unknown store (authorize not received yet)'); return; }
-  
-  if (event === 'app.uninstalled') {
-    await d.repo.setStoreStatus(store.id, 'uninstalled');
-    await d.repo.audit({ storeId: store.id, actor: 'system', action: 'app.uninstalled', result: 'store_marked' });
+async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promise<void> {
+  if (!isRecord(body)) {
     return;
   }
 
-  // 1. M1 - COD Order Created Flow
+   const merchant = String(body.merchant).trim();
+ if (merchant !== String(d.demoStoreId).trim()) {
+   return;
+ }
+
+  const data = body.data;
+  d.log.info({ event, fields: fieldNames(data, 1) }, 'salla event');
+
+  if (event === 'app.store.authorize') {
+    if (!isAuthorizeData(data)) {
+      throw new Error('Invalid app.store.authorize payload');
+    }
+    const store = await d.repo.upsertStore(merchant);
+    await d.tokens.saveFromAuthorize(store.id, data);
+    await d.repo.audit({
+      storeId: store.id,
+      actor: 'system',
+      action: 'app.store.authorize',
+      result: 'tokens_saved',
+    });
+    d.log.info({ event, merchant }, 'tokens saved');
+    return;
+  }
+
+  const store = await d.repo.getStoreByMerchant(merchant);
+  if (!store) {
+    d.log.warn({ event }, 'event for unknown store (authorize not received yet)');
+    return;
+  }
+
+  if (event === 'app.uninstalled') {
+    await d.repo.setStoreStatus(store.id, 'uninstalled');
+    await d.repo.audit({
+      storeId: store.id,
+      actor: 'system',
+      action: 'app.uninstalled',
+      result: 'store_marked',
+    });
+    return;
+  }
+
   if (event === 'order.created') {
-    if (store.status !== 'active') return;
-    const result = await d.cod.onOrderCreated(store.id, body.data);
+    if (store.status !== 'active') {
+      return;
+    }
+    const result = await d.cod.onOrderCreated(store.id, data);
     d.log.info({ event, result }, 'order.created handled');
     return;
   }
 
-  // 2. Salla Suggestion #1 - Order Status Notifications (L1 Thank You)
   if (event === 'order.status.updated') {
-    if (store.status !== 'active') return;
-    const newStatus = body.data?.status?.name || body.data?.status; 
-    
-    if (String(newStatus).toLowerCase() === 'delivered' || String(newStatus).toLowerCase() === 'completed') {
-      d.log.info({ event, order: body.data?.id }, 'Order delivered, sending L1 template (Thank You)');
-      
-      const phone = body.data?.customer?.mobile || '966500000000';
-      
+    if (store.status !== 'active') {
+      return;
+    }
+    const newStatus = readOrderStatusName(data).toLowerCase();
+    if (newStatus === 'delivered' || newStatus === 'completed') {
+      const orderId = readOptionalId(data);
+      d.log.info({ event, orderId }, 'order delivered, sending L1 thank-you template');
+
+      const phone = readCustomerMobile(data);
       try {
         await d.wa.sendText(phone, 'شكراً لطلبك من متجرنا! نتمنى أن تعجبك مشترياتك.');
-        await d.repo.audit({ storeId: store.id, actor: 'agent:l1-thank-you', action: 'order.delivered.thank_you', result: 'success' });
-        d.log.info({ phone }, 'L1 Thank You message sent');
-      } catch (err: any) {
-        d.log.warn({ error: err.message }, 'Failed to send L1 message (might not be on allowlist)');
+        await d.repo.audit({
+          storeId: store.id,
+          actor: 'agent:l1-thank-you',
+          action: 'order.delivered.thank_you',
+          result: 'success',
+        });
+        d.log.info({ event, storeId: store.id }, 'L1 thank-you message sent');
+      } catch (err: unknown) {
+        d.log.warn(
+          {
+            event,
+            storeId: store.id,
+            errorName: err instanceof Error ? err.name : 'UnknownError',
+          },
+          'failed to send L1 message (recipient may not be on allowlist)',
+        );
       }
     }
     return;
   }
 
-  // 3. Salla Suggestion #2 - Abandoned Cart Recovery (R2)
   if (event === 'abandoned.cart' || event === 'cart.abandoned') {
-    if (store.status !== 'active') return;
-    d.log.info({ event, cartId: body.data?.id }, 'Abandoned cart detected, initiating recovery flow');
-    
-    const phone = body.data?.customer?.mobile || '966500000000';
-    const customerName = body.data?.customer?.first_name || 'Customer';
-    
+    if (store.status !== 'active') {
+      return;
+    }
+    const cartId = readOptionalId(data);
+    d.log.info({ event, cartId }, 'abandoned cart detected, initiating recovery flow');
+
+    const phone = readCustomerMobile(data);
+    const customerName = readCustomerFirstName(data);
     try {
       const msg = `مرحباً ${customerName}، لقد تركت بعض المنتجات في سلة التسوق الخاصة بك. هل تريد إكمال طلبك؟`;
       await d.wa.sendText(phone, msg);
-      
-      await d.repo.audit({ storeId: store.id, actor: 'agent:r2-cart', action: 'cart.recovery.sent', result: 'success' });
-      d.log.info({ phone }, 'Cart recovery message sent');
-    } catch (err: any) {
-      d.log.warn({ error: err.message }, 'Failed to send cart recovery message (check allowlist)');
+      await d.repo.audit({
+        storeId: store.id,
+        actor: 'agent:r2-cart',
+        action: 'cart.recovery.sent',
+        result: 'success',
+      });
+      d.log.info({ event, storeId: store.id, cartId }, 'cart recovery message sent');
+    } catch (err: unknown) {
+      d.log.warn(
+        {
+          event,
+          storeId: store.id,
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        },
+        'failed to send cart recovery message (recipient may not be on allowlist)',
+      );
     }
-    return;
   }
 }
 
-async function handleMeta(d: HandlerDeps, body: any) {
-  // 1. Handle Button Replies (M1 COD Flow)
+async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
   for (const reply of readButtonReplies(body)) {
     const result = await d.cod.onButtonReply(reply);
     d.log.info({ result }, 'button reply handled');
   }
 
-  // 2. Handle Audio Messages (M4 Voice Assistant)
   for (const audio of readAudioMessages(body)) {
     try {
-      d.log.info({ from: audio.from }, 'audio message received, downloading...');
+      d.log.info({ messageId: audio.messageId }, 'audio message received, downloading');
       const buffer = await d.wa.downloadMedia(audio.audioId);
-      
-      d.log.info({ from: audio.from, size: buffer.length }, 'audio downloaded, transcribing with Groq...');
-      
-      // Actual Speech-to-Text (Groq Whisper)
-      const transcribedText = await transcribeAudio(buffer);
-      d.log.info({ from: audio.from, transcribedText }, 'transcription successful');
-      
-      // Parse Intent (Groq Llama 3)
-      const intentData = await parseIntent(transcribedText);
-      d.log.info({ from: audio.from, intent: intentData.intent, confidence: intentData.confidence }, 'intent parsed');
-      
-      // Create Reply based on Intent
+
+      d.log.info(
+        { messageId: audio.messageId, byteLength: buffer.length },
+        'audio downloaded, transcribing',
+      );
+      const transcribedText = await transcribeAudio(buffer, d.log);
+
+      const intentData = await parseIntent(transcribedText, d.log);
+      d.log.info(
+        {
+          messageId: audio.messageId,
+          intent: intentData.intent,
+          confidence: intentData.confidence,
+        },
+        'voice intent parsed',
+      );
+
       let replyMsg = `مرحباً، استلمت رسالتك الصوتية:\n"${transcribedText}"\n\n`;
-      
       if (intentData.intent === 'sales_today') {
-        replyMsg += `📊 مبيعات اليوم: 1,500 ريال (بيانات تجريبية)\nToday's Sales: 1,500 SAR (Mock Data)`;
+        replyMsg +=
+          '📊 مبيعات اليوم: 1,500 ريال (بيانات تجريبية)\nToday\'s Sales: 1,500 SAR (Mock Data)';
       } else if (intentData.intent === 'pending_orders') {
-        replyMsg += `📦 لديك 5 طلبات بحاجة للتأكيد (بيانات تجريبية).\nYou have 5 pending orders (Mock Data).`;
+        replyMsg +=
+          '📦 لديك 5 طلبات بحاجة للتأكيد (بيانات تجريبية).\nYou have 5 pending orders (Mock Data).';
       } else if (intentData.intent === 'talk_to_human') {
-        replyMsg += `جاري تحويلك إلى أحد موظفينا، يرجى الانتظار قليلاً. (Transferring you to a human agent...)\n`;
-        // Salla Suggestion #3 - Team Inbox / Human Handoff Trigger
-        d.log.info({ from: audio.from }, 'HUMAN HANDOFF TRIGGERED: Assigned to Team Inbox');
+        replyMsg +=
+          'جاري تحويلك إلى أحد موظفينا، يرجى الانتظار قليلاً. (Transferring you to a human agent...)\n';
+        d.log.info({ messageId: audio.messageId }, 'human handoff triggered for team inbox');
       } else {
-        replyMsg += `عذراً، لم أفهم طلبك. جرب أن تسأل عن "المبيعات" أو "الطلبات المعلقة".\nSorry, I didn't understand. Try asking about "sales" or "pending orders".`;
+        replyMsg +=
+          'عذراً، لم أفهم طلبك. جرب أن تسأل عن "المبيعات" أو "الطلبات المعلقة".\nSorry, I didn\'t understand. Try asking about "sales" or "pending orders".';
       }
-      
+
       await d.wa.sendText(audio.from, replyMsg);
-      d.log.info({ from: audio.from }, 'audio reply sent');
-      
-    } catch (err: any) {
-      d.log.error({ error: err.message }, 'failed to process audio');
-      await d.wa.sendText(audio.from, 'عذراً، حدث خطأ أثناء معالجة رسالتك الصوتية.'); 
+      d.log.info({ messageId: audio.messageId }, 'audio reply sent');
+    } catch (err: unknown) {
+      d.log.error(
+        {
+          messageId: audio.messageId,
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        },
+        'failed to process audio message',
+      );
+      try {
+        await d.wa.sendText(audio.from, 'عذراً، حدث خطأ أثناء معالجة رسالتك الصوتية.');
+      } catch (replyErr: unknown) {
+        d.log.warn(
+          {
+            messageId: audio.messageId,
+            errorName: replyErr instanceof Error ? replyErr.name : 'UnknownError',
+          },
+          'failed to send audio error fallback reply',
+        );
+      }
     }
   }
 }

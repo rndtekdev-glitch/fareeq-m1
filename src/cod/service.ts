@@ -1,90 +1,282 @@
-// The COD agent for M1. Fixed code paths; no LLM in M1.
-//  order.created (COD) -> create flow -> send WhatsApp buttons -> awaiting
-//  button "confirm"    -> tag (and optional status) in Salla  -> confirmed
-//  button "cancel"     -> tag "cancel requested" only (never cancels; approval queue comes in M2)
 import type { Repo } from '../db/types.js';
 import { normalizePhone, type FieldCrypto } from '../lib/crypto.js';
 import type { Logger } from '../logger.js';
 import type { SallaClient } from '../salla/client.js';
 import { readCodOrder } from '../salla/payload.js';
-import { parseButtonId, RecipientNotAllowedError, type WhatsAppClient } from '../whatsapp/client.js';
+import {
+  parseButtonId,
+  RecipientNotAllowedError,
+  type WhatsAppClient,
+} from '../whatsapp/client.js';
 import { nextState } from './stateMachine.js';
 
+const MS_PER_DAY = 24 * 3600 * 1000;
+const DEFAULT_RETENTION_DAYS = 90;
+
+/** Outcome returned by {@link CodService.onOrderCreated}. */
+export type CodOrderResult =
+  | 'started'
+  | 'not_cod'
+  | 'duplicate'
+  | 'no_phone'
+  | 'unreadable'
+  | 'not_allowed';
+
+/** Outcome returned by {@link CodService.onButtonReply}. */
+export type CodButtonReplyResult = 'confirmed' | 'cancel_requested' | 'ignored';
+
+/** Inbound WhatsApp interactive button reply payload handled by {@link CodService}. */
+export interface CodButtonReplyInput {
+  from: string;
+  buttonId: string;
+}
+
+/**
+ * Dependencies injected into {@link CodService}.
+ */
 export interface CodServiceDeps {
-  repo: Repo; crypto: FieldCrypto; salla: SallaClient; wa: WhatsAppClient; log: Logger;
-  confirmedTag: string; cancelRequestedTag: string; confirmedStatusSlug: string;
+  repo: Repo;
+  crypto: FieldCrypto;
+  salla: SallaClient;
+  wa: WhatsAppClient;
+  log: Logger;
+  confirmedTag: string;
+  cancelRequestedTag: string;
+  confirmedStatusSlug: string;
   retentionDays?: number;
 }
 
-const DAY = 24 * 3600 * 1000;
-
+/**
+ * Deterministic orchestrator for the R1 Cash-on-Delivery (COD) confirmation workflow:
+ * - `order.created` (COD) -> persist encrypted flow -> send WhatsApp buttons -> `awaiting`
+ * - Shopper `confirm` tap -> add Salla tag (and optional status) -> `confirmed`
+ * - Shopper `cancel` tap -> add `cancel_requested` tag only (never cancels order directly)
+ */
 export class CodService {
   constructor(private readonly d: CodServiceDeps) {}
 
-  async onOrderCreated(storeId: number, data: unknown): Promise<'started' | 'not_cod' | 'duplicate' | 'no_phone' | 'unreadable' | 'not_allowed'> {
-    const o = readCodOrder(data);
-    if (!o) return 'unreadable';
-    if (!o.isCod) return 'not_cod';
-    const phone = normalizePhone(o.phoneRaw, o.phoneCountryCode);
+  /**
+   * Starts a COD confirmation flow when a Salla `order.created` webhook arrives.
+   * Encrypts customer PII at rest and enforces WhatsApp allowlist guards during dispatch.
+   *
+   * @param storeId - Internal store ID owning the order.
+   * @param data - Unparsed `body.data` payload from the Salla webhook.
+   * @returns Outcome status describing whether the flow started or why it was skipped.
+   */
+  async onOrderCreated(storeId: number, data: unknown): Promise<CodOrderResult> {
+    const order = readCodOrder(data);
+    if (!order) {
+      return 'unreadable';
+    }
+    if (!order.isCod) {
+      return 'not_cod';
+    }
+
+    const phone = normalizePhone(order.phoneRaw, order.phoneCountryCode);
     if (!phone) {
-      await this.d.repo.audit({ storeId, actor: 'agent', action: 'cod.start', target: `order:${o.orderId}`, result: 'no_phone' });
+      try {
+        await this.d.repo.audit({
+          storeId,
+          actor: 'agent',
+          action: 'cod.start',
+          target: `order:${order.orderId}`,
+          result: 'no_phone',
+        });
+      } catch (err: unknown) {
+        this.d.log.error(
+          {
+            storeId,
+            errorName: err instanceof Error ? err.name : 'UnknownError',
+          },
+          'failed to audit missing phone for cod order',
+        );
+        throw err;
+      }
       return 'no_phone';
     }
-    const flow = await this.d.repo.createCodFlow({
-      storeId, sallaOrderId: o.orderId, orderRef: o.orderRef, totalAmount: o.totalAmount, currency: o.currency,
-      state: 'new', phoneEnc: this.d.crypto.encrypt(phone), phoneHash: this.d.crypto.hashPhone(phone),
-      firstNameEnc: o.firstName ? this.d.crypto.encrypt(String(o.firstName)) : null,
-      deleteAfter: new Date(Date.now() + (this.d.retentionDays ?? 90) * DAY),
-    });
-    if (!flow) return 'duplicate';
+
+    let flow: Awaited<ReturnType<Repo['createCodFlow']>>;
+    try {
+      const retentionDays = this.d.retentionDays ?? DEFAULT_RETENTION_DAYS;
+      flow = await this.d.repo.createCodFlow({
+        storeId,
+        sallaOrderId: order.orderId,
+        orderRef: order.orderRef,
+        totalAmount: order.totalAmount,
+        currency: order.currency,
+        state: 'new',
+        phoneEnc: this.d.crypto.encrypt(phone),
+        phoneHash: this.d.crypto.hashPhone(phone),
+        firstNameEnc: order.firstName ? this.d.crypto.encrypt(String(order.firstName)) : null,
+        deleteAfter: new Date(Date.now() + retentionDays * MS_PER_DAY),
+      });
+    } catch (err: unknown) {
+      this.d.log.error(
+        {
+          storeId,
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        },
+        'failed to create cod flow',
+      );
+      throw err;
+    }
+
+    if (!flow) {
+      return 'duplicate';
+    }
 
     try {
       const waId = await this.d.wa.sendCodConfirmation({
-        to: phone, flowId: flow.id, orderRef: o.orderRef ?? o.orderId,
-        totalText: o.totalAmount !== null ? `${o.totalAmount} ${o.currency ?? ''}`.trim() : '-',
-        firstName: o.firstName ? String(o.firstName) : null,
+        to: phone,
+        flowId: flow.id,
+        orderRef: order.orderRef ?? order.orderId,
+        totalText:
+          order.totalAmount !== null
+            ? `${order.totalAmount} ${order.currency ?? ''}`.trim()
+            : '-',
+        firstName: order.firstName ? String(order.firstName) : null,
       });
-      await this.d.repo.transitionCodFlow(flow.id, 'new', nextState('new', 'template_sent')!, { waMessageId: waId ?? undefined });
-      await this.d.repo.audit({ storeId, actor: 'agent', action: 'cod.send_confirmation', target: `flow:${flow.id}`, result: 'ok' });
+
+      const awaitingState = nextState('new', 'template_sent');
+      if (!awaitingState) {
+        throw new Error('Invalid COD state transition from new on template_sent');
+      }
+
+      await this.d.repo.transitionCodFlow(flow.id, 'new', awaitingState, {
+        waMessageId: waId ?? undefined,
+      });
+      await this.d.repo.audit({
+        storeId,
+        actor: 'agent',
+        action: 'cod.send_confirmation',
+        target: `flow:${flow.id}`,
+        result: 'ok',
+      });
       this.d.log.info({ flowId: flow.id }, 'cod confirmation sent');
       return 'started';
-    } catch (err) {
+    } catch (err: unknown) {
       const notAllowed = err instanceof RecipientNotAllowedError;
-      await this.d.repo.transitionCodFlow(flow.id, 'new', 'skipped', { closed: true });
-      await this.d.repo.audit({ storeId, actor: 'agent', action: 'cod.send_confirmation', target: `flow:${flow.id}`, result: notAllowed ? 'blocked_by_allowlist' : 'send_failed' });
-      this.d.log.warn({ flowId: flow.id, reason: notAllowed ? 'allowlist' : 'send_failed' }, 'cod confirmation not sent');
-      if (notAllowed) return 'not_allowed';
+      try {
+        await this.d.repo.transitionCodFlow(flow.id, 'new', 'skipped', { closed: true });
+        await this.d.repo.audit({
+          storeId,
+          actor: 'agent',
+          action: 'cod.send_confirmation',
+          target: `flow:${flow.id}`,
+          result: notAllowed ? 'blocked_by_allowlist' : 'send_failed',
+        });
+      } catch (auditErr: unknown) {
+        this.d.log.error(
+          {
+            flowId: flow.id,
+            errorName: auditErr instanceof Error ? auditErr.name : 'UnknownError',
+          },
+          'failed to record skipped cod flow state',
+        );
+      }
+
+      this.d.log.warn(
+        {
+          flowId: flow.id,
+          reason: notAllowed ? 'allowlist' : 'send_failed',
+        },
+        'cod confirmation not sent',
+      );
+
+      if (notAllowed) {
+        return 'not_allowed';
+      }
       throw err;
     }
   }
 
-  async onButtonReply(r: { from: string; buttonId: string }): Promise<'confirmed' | 'cancel_requested' | 'ignored'> {
-    const parsed = parseButtonId(r.buttonId);
-    if (!parsed) return 'ignored';
-    const flow = await this.d.repo.getCodFlow(parsed.flowId);
-    // The button must come from the same phone the flow was sent to (prevents forged button ids).
-    if (!flow || flow.phoneHash !== this.d.crypto.hashPhone(r.from)) return 'ignored';
-
-    const event = parsed.action === 'confirm' ? 'shopper_confirm' : 'shopper_cancel';
-    const to = nextState(flow.state, event);
-    if (!to) return 'ignored'; // already handled, or not allowed in this state
-    const won = await this.d.repo.transitionCodFlow(flow.id, flow.state, to, { closed: true });
-    if (!won) return 'ignored'; // a duplicate delivery got there first
-
-    if (to === 'confirmed') {
-      await this.d.salla.addOrderTag(flow.storeId, flow.sallaOrderId, this.d.confirmedTag);
-      if (this.d.confirmedStatusSlug) await this.d.salla.updateOrderStatus(flow.storeId, flow.sallaOrderId, this.d.confirmedStatusSlug);
-      await this.safeReply(r.from, 'تم تأكيد طلبك، شكراً لك ✅');
-    } else {
-      await this.d.salla.addOrderTag(flow.storeId, flow.sallaOrderId, this.d.cancelRequestedTag);
-      await this.safeReply(r.from, 'وصلنا طلب الإلغاء، وبيتواصل معك المتجر قريباً.');
+  /**
+   * Handles an inbound WhatsApp quick-reply or interactive button tap from a shopper.
+   * Verifies sender phone ownership via HMAC hash before applying a compare-and-set
+   * state transition and updating the order in Salla.
+   *
+   * @param reply - Inbound sender digits and button identifier (`cod:<action>:<flowId>`).
+   * @returns Outcome describing whether the order was confirmed, marked cancel-requested, or ignored.
+   */
+  async onButtonReply(reply: CodButtonReplyInput): Promise<CodButtonReplyResult> {
+    const parsed = parseButtonId(reply.buttonId);
+    if (!parsed) {
+      return 'ignored';
     }
-    await this.d.repo.audit({ storeId: flow.storeId, actor: 'agent', action: `cod.${to}`, target: `flow:${flow.id}`, result: 'ok' });
-    this.d.log.info({ flowId: flow.id, state: to }, 'cod flow closed');
-    return to === 'confirmed' ? 'confirmed' : 'cancel_requested';
+
+    try {
+      const flow = await this.d.repo.getCodFlow(parsed.flowId);
+      // Security: sender phone hash must match the flow's recipient hash to prevent forged button IDs.
+      if (!flow || flow.phoneHash !== this.d.crypto.hashPhone(reply.from)) {
+        return 'ignored';
+      }
+
+      const event = parsed.action === 'confirm' ? 'shopper_confirm' : 'shopper_cancel';
+      const targetState = nextState(flow.state, event);
+      if (!targetState) {
+        return 'ignored';
+      }
+
+      const wonTransition = await this.d.repo.transitionCodFlow(
+        flow.id,
+        flow.state,
+        targetState,
+        { closed: true },
+      );
+      if (!wonTransition) {
+        return 'ignored';
+      }
+
+      if (targetState === 'confirmed') {
+        await this.d.salla.addOrderTag(flow.storeId, flow.sallaOrderId, this.d.confirmedTag);
+        if (this.d.confirmedStatusSlug) {
+          await this.d.salla.updateOrderStatus(
+            flow.storeId,
+            flow.sallaOrderId,
+            this.d.confirmedStatusSlug,
+          );
+        }
+        await this.safeReply(reply.from, 'تم تأكيد طلبك، شكراً لك ✅');
+      } else {
+        // One Rule safety invariant: never cancel a Salla order automatically; tag for review only.
+        await this.d.salla.addOrderTag(
+          flow.storeId,
+          flow.sallaOrderId,
+          this.d.cancelRequestedTag,
+        );
+        await this.safeReply(reply.from, 'وصلنا طلب الإلغاء، وبيتواصل معك المتجر قريباً.');
+      }
+
+      await this.d.repo.audit({
+        storeId: flow.storeId,
+        actor: 'agent',
+        action: `cod.${targetState}`,
+        target: `flow:${flow.id}`,
+        result: 'ok',
+      });
+      this.d.log.info({ flowId: flow.id, state: targetState }, 'cod flow closed');
+      return targetState === 'confirmed' ? 'confirmed' : 'cancel_requested';
+    } catch (err: unknown) {
+      this.d.log.error(
+        {
+          flowId: parsed.flowId,
+          action: parsed.action,
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        },
+        'failed to process cod button reply',
+      );
+      throw err;
+    }
   }
 
-  private async safeReply(to: string, text: string) {
-    try { await this.d.wa.sendText(to, text); } catch (err) { this.d.log.warn({ reason: (err as Error).name }, 'reply not sent'); }
+  private async safeReply(to: string, text: string): Promise<void> {
+    try {
+      await this.d.wa.sendText(to, text);
+    } catch (err: unknown) {
+      this.d.log.warn(
+        { reason: err instanceof Error ? err.name : 'UnknownError' },
+        'reply not sent',
+      );
+    }
   }
 }

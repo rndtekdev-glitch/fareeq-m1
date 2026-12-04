@@ -1,38 +1,136 @@
-// Job queue. PgBossQueue in real runs; InlineQueue in tests (runs the handler straight away).
 import { PgBoss } from 'pg-boss';
+import { createLogger, type Logger } from '../logger.js';
 
+/** Supported background job queue names. */
 export type JobName = 'salla.event' | 'meta.event';
-export interface JobData { eventId: number }
+
+/** Minimal job payload stored in the queue (encrypted payloads stay in `webhook_events`). */
+export interface JobData {
+  eventId: number;
+}
+
+/** Async worker callback invoked when a queued job is dequeued. */
 export type JobHandler = (name: JobName, data: JobData) => Promise<void>;
 
+/** Queue abstraction implemented by {@link PgBossQueue} and {@link InlineQueue}. */
 export interface Queue {
+  /** Enqueues a job referencing a persisted webhook event ID. */
   send(name: JobName, data: JobData): Promise<void>;
 }
 
+/**
+ * Synchronous in-process queue used by unit and E2E tests to run job handlers immediately.
+ */
 export class InlineQueue implements Queue {
   constructor(private handler?: JobHandler) {}
-  setHandler(h: JobHandler) { this.handler = h; }
-  async send(name: JobName, data: JobData) { if (this.handler) await this.handler(name, data); }
-}
 
-export const JOB_NAMES: JobName[] = ['salla.event', 'meta.event'];
+  /** Registers or replaces the inline job handler. */
+  setHandler(handler: JobHandler): void {
+    this.handler = handler;
+  }
 
-export class PgBossQueue implements Queue {
-  private constructor(private readonly boss: PgBoss) {}
-  static async start(connectionString: string): Promise<PgBossQueue> {
-    const boss = new PgBoss(connectionString);
-    await boss.start();
-    for (const n of JOB_NAMES) await boss.createQueue(n);
-    return new PgBossQueue(boss);
-  }
-  async send(name: JobName, data: JobData) {
-    // Only the internal event id goes into the queue; the payload stays encrypted in webhook_events.
-    await this.boss.send(name, data, { retryLimit: 5, retryDelay: 10, retryBackoff: true });
-  }
-  async work(handler: JobHandler) {
-    for (const n of JOB_NAMES) {
-      await this.boss.work<JobData>(n, async (jobs) => { for (const j of jobs) await handler(n, j.data); });
+  /** @inheritdoc */
+  async send(name: JobName, data: JobData): Promise<void> {
+    if (this.handler) {
+      await this.handler(name, data);
     }
   }
-  stop() { return this.boss.stop(); }
+}
+
+/** Canonical list of queues provisioned on worker/API startup. */
+export const JOB_NAMES: readonly JobName[] = ['salla.event', 'meta.event'];
+
+/**
+ * PostgreSQL-backed durable job queue powered by `pg-boss` with exponential backoff retries.
+ */
+export class PgBossQueue implements Queue {
+  private constructor(
+    private readonly boss: PgBoss,
+    private readonly log: Logger,
+  ) {}
+
+  /**
+   * Starts `pg-boss` and ensures all required queues exist.
+   *
+   * @param connectionString - PostgreSQL connection URI.
+   * @param log - Optional Pino logger instance.
+   * @returns Started {@link PgBossQueue} instance.
+   */
+  static async start(
+    connectionString: string,
+    log: Logger = createLogger(),
+  ): Promise<PgBossQueue> {
+    try {
+      const boss = new PgBoss(connectionString);
+      await boss.start();
+      for (const name of JOB_NAMES) {
+        await boss.createQueue(name);
+      }
+      return new PgBossQueue(boss, log);
+    } catch (err: unknown) {
+      log.error(
+        { errorName: err instanceof Error ? err.name : 'UnknownError' },
+        'failed to start pg-boss queue',
+      );
+      throw err;
+    }
+  }
+
+  /** @inheritdoc */
+  async send(name: JobName, data: JobData): Promise<void> {
+    try {
+      // Security: only the internal event ID enters the queue; payloads stay encrypted in Postgres.
+      await this.boss.send(name, data, {
+        retryLimit: 5,
+        retryDelay: 10,
+        retryBackoff: true,
+      });
+    } catch (err: unknown) {
+      this.log.error(
+        {
+          queue: name,
+          eventId: data.eventId,
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        },
+        'failed to enqueue job',
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * Subscribes `handler` to all registered job queues.
+   *
+   * @param handler - Worker function processing each dequeued job.
+   */
+  async work(handler: JobHandler): Promise<void> {
+    try {
+      for (const name of JOB_NAMES) {
+        await this.boss.work<JobData>(name, async (jobs): Promise<void> => {
+          for (const job of jobs) {
+            await handler(name, job.data);
+          }
+        });
+      }
+    } catch (err: unknown) {
+      this.log.error(
+        { errorName: err instanceof Error ? err.name : 'UnknownError' },
+        'failed to register queue workers',
+      );
+      throw err;
+    }
+  }
+
+  /** Gracefully stops the underlying `pg-boss` instance. */
+  async stop(): Promise<void> {
+    try {
+      await this.boss.stop();
+    } catch (err: unknown) {
+      this.log.error(
+        { errorName: err instanceof Error ? err.name : 'UnknownError' },
+        'failed to stop pg-boss queue cleanly',
+      );
+      throw err;
+    }
+  }
 }

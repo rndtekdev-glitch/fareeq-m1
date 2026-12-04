@@ -1,97 +1,149 @@
-// Force WASM backend for @xenova/transformers to avoid Windows native binary errors
+// Force WASM backend for @xenova/transformers to avoid native ONNX runtime binary issues on Windows.
 process.env.ONNXRUNTIME_BACKEND = 'wasm';
 
 import 'dotenv/config';
-import Groq from 'groq-sdk';
-import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { pipeline } from '@xenova/transformers';
-import ffmpeg from 'fluent-ffmpeg';
 import ffmpegStatic from 'ffmpeg-static';
+import ffmpeg from 'fluent-ffmpeg';
+import Groq from 'groq-sdk';
+import { createLogger, type Logger } from '../logger.js';
 
-// Tell fluent-ffmpeg where to find the ffmpeg binary
-if (ffmpegStatic) {
-  // Use 'as any' to bypass the incorrect type definition in ffmpeg-static
-  ffmpeg.setFfmpegPath(ffmpegStatic as any);
+function resolveFfmpegPath(mod: unknown): string | null {
+  if (typeof mod === 'string' && mod.length > 0) {
+    return mod;
+  }
+  if (mod !== null && typeof mod === 'object' && 'default' in mod) {
+    const def = (mod as { default: unknown }).default;
+    return typeof def === 'string' && def.length > 0 ? def : null;
+  }
+  return null;
 }
 
-// Cache the local model so it doesn't download/reload on every request
-let localWhisperPipeline: any = null;
+const resolvedFfmpegPath = resolveFfmpegPath(ffmpegStatic);
+if (resolvedFfmpegPath) {
+  ffmpeg.setFfmpegPath(resolvedFfmpegPath);
+}
 
-async function getLocalWhisper() {
+type LocalWhisperOutput = { text?: string } | Array<{ text?: string }>;
+type LocalWhisperPipeline = (
+  audioPath: string,
+  options: { language: string; task: string },
+) => Promise<LocalWhisperOutput>;
+
+let localWhisperPipeline: LocalWhisperPipeline | null = null;
+
+async function safeUnlink(filePath: string): Promise<void> {
+  try {
+    await unlink(filePath);
+  } catch {
+    // Best-effort cleanup; ignore missing temporary files.
+  }
+}
+
+async function getLocalWhisper(log: Logger): Promise<LocalWhisperPipeline> {
   if (!localWhisperPipeline) {
-    console.log('[STT] Loading local Whisper model (Xenova/whisper-tiny)... This may take a moment on first run.');
-    localWhisperPipeline = await pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny');
+    log.info({ model: 'Xenova/whisper-tiny' }, 'loading local whisper model');
+    // Lazy import avoids loading native ONNX bindings at module import time when local STT is unused.
+    const { pipeline } = await import('@xenova/transformers');
+    const loaded = await pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny');
+    localWhisperPipeline = loaded as unknown as LocalWhisperPipeline;
   }
   return localWhisperPipeline;
 }
 
-async function transcribeLocal(audioBuffer: Buffer): Promise<string> {
-  const tempOggPath = path.join(os.tmpdir(), `fareeq-in-${Date.now()}.ogg`);
-  const tempWavPath = path.join(os.tmpdir(), `fareeq-out-${Date.now()}.wav`);
+async function convertOggToWav(inputPath: string, outputPath: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    ffmpeg(inputPath)
+      .toFormat('wav')
+      .audioFrequency(16_000)
+      .audioChannels(1)
+      .on('end', (): void => resolve())
+      .on('error', (err: Error): void => reject(err))
+      .save(outputPath);
+  });
+}
+
+async function transcribeLocal(audioBuffer: Buffer, log: Logger): Promise<string> {
+  const suffix = `${Date.now()}-${randomUUID()}`;
+  const tempOggPath = path.join(os.tmpdir(), `fareeq-in-${suffix}.ogg`);
+  const tempWavPath = path.join(os.tmpdir(), `fareeq-out-${suffix}.wav`);
 
   try {
-    // 1. Save original WhatsApp OGG file
-    fs.writeFileSync(tempOggPath, audioBuffer);
+    await writeFile(tempOggPath, audioBuffer);
+    await convertOggToWav(tempOggPath, tempWavPath);
 
-    // 2. Convert OGG to WAV using FFmpeg (16kHz, mono - required by Whisper)
-    await new Promise((resolve, reject) => {
-      ffmpeg(tempOggPath)
-        .toFormat('wav')
-        .audioFrequency(16000)
-        .audioChannels(1)
-        .on('end', resolve)
-        .on('error', reject)
-        .save(tempWavPath);
-    });
-
-    // 3. Load the local model (WASM backend)
-    const whisper = await getLocalWhisper();
-
-    // 4. Transcribe
-    console.log('[STT] Transcribing locally...');
+    const whisper = await getLocalWhisper(log);
+    log.info({ provider: 'local', byteLength: audioBuffer.length }, 'transcribing audio');
     const result = await whisper(tempWavPath, {
-      language: 'ar', // Force Arabic/Urdu for better accuracy locally
+      language: 'ar',
       task: 'transcribe',
     });
 
-    return result.text;
-  } catch (error) {
-    console.error('[STT] Local transcription error:', error);
-    throw error;
+    const text = Array.isArray(result) ? result[0]?.text : result.text;
+    return typeof text === 'string' ? text : '';
+  } catch (err: unknown) {
+    log.error(
+      {
+        provider: 'local',
+        errorName: err instanceof Error ? err.name : 'UnknownError',
+      },
+      'local transcription failed',
+    );
+    throw err;
   } finally {
-    // Cleanup temp files
-    if (fs.existsSync(tempOggPath)) fs.unlinkSync(tempOggPath);
-    if (fs.existsSync(tempWavPath)) fs.unlinkSync(tempWavPath);
+    await Promise.all([safeUnlink(tempOggPath), safeUnlink(tempWavPath)]);
   }
 }
 
-export async function transcribeAudio(audioBuffer: Buffer): Promise<string> {
+/**
+ * Transcribes an inbound WhatsApp voice note buffer to text.
+ * Attempts cloud transcription via Groq Whisper first when `GROQ_API_KEY` is configured,
+ * falling back to the local WASM Whisper model if Groq fails or is unconfigured.
+ *
+ * @param audioBuffer - Raw OGG/Opus audio bytes downloaded from Meta.
+ * @param log - Optional Pino logger instance (never logs transcription contents).
+ * @returns The transcribed text string.
+ */
+export async function transcribeAudio(
+  audioBuffer: Buffer,
+  log: Logger = createLogger(),
+): Promise<string> {
   const apiKey = process.env.GROQ_API_KEY;
-  
-  // 1. Try Groq (Cloud API) First
+
   if (apiKey) {
+    const tempFilePath = path.join(
+      os.tmpdir(),
+      `fareeq-audio-${Date.now()}-${randomUUID()}.ogg`,
+    );
     try {
       const groq = new Groq({ apiKey });
-      const tempFilePath = path.join(os.tmpdir(), `fareeq-audio-${Date.now()}.ogg`);
-      fs.writeFileSync(tempFilePath, audioBuffer);
+      await writeFile(tempFilePath, audioBuffer);
 
-      console.log('[STT] Transcribing with Groq (Cloud)...');
+      log.info({ provider: 'groq', byteLength: audioBuffer.length }, 'transcribing audio');
       const transcription = await groq.audio.transcriptions.create({
-        file: fs.createReadStream(tempFilePath),
+        file: createReadStream(tempFilePath),
         model: 'whisper-large-v3-turbo',
       });
 
-      fs.unlinkSync(tempFilePath);
       return transcription.text;
-    } catch (error) {
-      console.warn('[STT] Groq failed. Falling back to local model...', error);
+    } catch (err: unknown) {
+      log.warn(
+        {
+          provider: 'groq',
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        },
+        'groq transcription failed; falling back to local model',
+      );
+    } finally {
+      await safeUnlink(tempFilePath);
     }
   } else {
-    console.log('[STT] No GROQ_API_KEY found. Using local model...');
+    log.info({ provider: 'local' }, 'GROQ_API_KEY not configured; using local STT model');
   }
 
-  // 2. Fallback to Local Model
-  return await transcribeLocal(audioBuffer);
+  return transcribeLocal(audioBuffer, log);
 }

@@ -1,20 +1,61 @@
-// API process: receives webhooks and queues jobs. Run: npm run dev:api
 import pg from 'pg';
-import { loadConfig } from './config.js';
-import { createLogger } from './logger.js';
-import { PgRepo } from './db/pgRepo.js';
-import { PgBossQueue } from './queue/queue.js';
-import { FieldCrypto } from './lib/crypto.js';
 import { buildApp } from './app.js';
+import { loadConfig } from './config.js';
+import { PgRepo } from './db/pgRepo.js';
+import { FieldCrypto } from './lib/crypto.js';
+import { createLogger } from './logger.js';
+import { PgBossQueue } from './queue/queue.js';
 
-const cfg = loadConfig();
-const log = createLogger(cfg.LOG_LEVEL);
-const pool = new pg.Pool({ connectionString: cfg.DATABASE_URL });
-const queue = await PgBossQueue.start(cfg.DATABASE_URL);
-const app = await buildApp(cfg, new PgRepo(pool), queue, log, new FieldCrypto(cfg.FIELD_ENCRYPTION_KEY, cfg.PHONE_HASH_KEY));
-await app.listen({ port: cfg.PORT, host: '0.0.0.0' });
-log.info({ port: cfg.PORT, mode: cfg.APP_MODE }, 'api listening (demo store only)');
+async function startApiServer(): Promise<void> {
+  const cfg = loadConfig();
+  const log = createLogger(cfg.LOG_LEVEL);
+  const pool = new pg.Pool({ connectionString: cfg.DATABASE_URL });
+  let queue: PgBossQueue | undefined;
 
-const stop = async () => { await app.close(); await queue.stop(); await pool.end(); process.exit(0); };
-process.on('SIGINT', stop);
-process.on('SIGTERM', stop);
+  try {
+    queue = await PgBossQueue.start(cfg.DATABASE_URL, log);
+    const app = await buildApp(
+      cfg,
+      new PgRepo(pool, log),
+      queue,
+      log,
+      new FieldCrypto(cfg.FIELD_ENCRYPTION_KEY, cfg.PHONE_HASH_KEY),
+    );
+
+    await app.listen({ port: cfg.PORT, host: '0.0.0.0' });
+    log.info({ port: cfg.PORT, mode: cfg.APP_MODE }, 'api listening (demo store only)');
+
+    const stop = async (signal: string): Promise<void> => {
+      log.info({ signal }, 'shutting down API server');
+      try {
+        await app.close();
+        await queue?.stop();
+        await pool.end();
+        process.exit(0);
+      } catch (err: unknown) {
+        log.error(
+          { errorName: err instanceof Error ? err.name : 'UnknownError' },
+          'API shutdown encountered an error',
+        );
+        process.exit(1);
+      }
+    };
+
+    process.on('SIGINT', (): void => {
+      void stop('SIGINT');
+    });
+    process.on('SIGTERM', (): void => {
+      void stop('SIGTERM');
+    });
+  } catch (err: unknown) {
+    log.error(
+      { errorName: err instanceof Error ? err.name : 'UnknownError' },
+      'API server failed to start',
+    );
+    await queue?.stop().catch((): undefined => undefined);
+    await pool.end().catch((): undefined => undefined);
+    process.exit(1);
+  }
+}
+
+void startApiServer();

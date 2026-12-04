@@ -1,19 +1,52 @@
-// Worker process: runs queued jobs (the COD agent). Run: npm run dev:worker
 import pg from 'pg';
-import { loadConfig } from './config.js';
-import { createLogger } from './logger.js';
-import { PgRepo } from './db/pgRepo.js';
-import { PgBossQueue } from './queue/queue.js';
 import { buildServices } from './app.js';
+import { loadConfig } from './config.js';
+import { PgRepo } from './db/pgRepo.js';
+import { createLogger } from './logger.js';
+import { PgBossQueue } from './queue/queue.js';
 
-const cfg = loadConfig();
-const log = createLogger(cfg.LOG_LEVEL);
-const pool = new pg.Pool({ connectionString: cfg.DATABASE_URL });
-const { handler } = buildServices(cfg, new PgRepo(pool), log);
-const queue = await PgBossQueue.start(cfg.DATABASE_URL);
-await queue.work(handler);
-log.info({ mode: cfg.APP_MODE }, 'worker started (demo store only)');
+async function startWorker(): Promise<void> {
+  const cfg = loadConfig();
+  const log = createLogger(cfg.LOG_LEVEL);
+  const pool = new pg.Pool({ connectionString: cfg.DATABASE_URL });
+  let queue: PgBossQueue | undefined;
 
-const stop = async () => { await queue.stop(); await pool.end(); process.exit(0); };
-process.on('SIGINT', stop);
-process.on('SIGTERM', stop);
+  try {
+    const { handler } = buildServices(cfg, new PgRepo(pool, log), log);
+    queue = await PgBossQueue.start(cfg.DATABASE_URL, log);
+    await queue.work(handler);
+    log.info({ mode: cfg.APP_MODE }, 'worker started (demo store only)');
+
+    const stop = async (signal: string): Promise<void> => {
+      log.info({ signal }, 'shutting down worker');
+      try {
+        await queue?.stop();
+        await pool.end();
+        process.exit(0);
+      } catch (err: unknown) {
+        log.error(
+          { errorName: err instanceof Error ? err.name : 'UnknownError' },
+          'worker shutdown encountered an error',
+        );
+        process.exit(1);
+      }
+    };
+
+    process.on('SIGINT', (): void => {
+      void stop('SIGINT');
+    });
+    process.on('SIGTERM', (): void => {
+      void stop('SIGTERM');
+    });
+  } catch (err: unknown) {
+    log.error(
+      { errorName: err instanceof Error ? err.name : 'UnknownError' },
+      'worker failed to start',
+    );
+    await queue?.stop().catch((): undefined => undefined);
+    await pool.end().catch((): undefined => undefined);
+    process.exit(1);
+  }
+}
+
+void startWorker();

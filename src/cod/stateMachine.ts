@@ -1,24 +1,64 @@
-// COD flow states for R1. Pure logic: no I/O. M1 uses new -> awaiting -> confirmed | cancel_requested.
-// M2 adds reminded, unconfirmed (staff call list), address_review and approval outcomes.
+/**
+ * Pure COD confirmation flow states (zero I/O).
+ * M1 transitions `new -> awaiting -> confirmed | cancel_requested | skipped`.
+ * M2 extends the lifecycle with `reminded` and `unconfirmed` (staff call list).
+ */
 export type CodState =
-  | 'new' | 'awaiting' | 'confirmed' | 'cancel_requested' | 'skipped'
-  | 'reminded' | 'unconfirmed';
+  | 'new'
+  | 'awaiting'
+  | 'confirmed'
+  | 'cancel_requested'
+  | 'skipped'
+  | 'reminded'
+  | 'unconfirmed';
 
-export type CodEvent = 'template_sent' | 'send_failed_skip' | 'shopper_confirm' | 'shopper_cancel' | 'reminder_sent' | 'timeout';
+/** Events that trigger deterministic transitions in {@link nextState}. */
+export type CodEvent =
+  | 'template_sent'
+  | 'send_failed_skip'
+  | 'shopper_confirm'
+  | 'shopper_cancel'
+  | 'reminder_sent'
+  | 'timeout';
 
-const table: Record<CodState, Partial<Record<CodEvent, CodState>>> = {
+const TRANSITION_TABLE: Record<CodState, Partial<Record<CodEvent, CodState>>> = {
   new: { template_sent: 'awaiting', send_failed_skip: 'skipped' },
-  awaiting: { shopper_confirm: 'confirmed', shopper_cancel: 'cancel_requested', reminder_sent: 'reminded' },
-  reminded: { shopper_confirm: 'confirmed', shopper_cancel: 'cancel_requested', timeout: 'unconfirmed' },
+  awaiting: {
+    shopper_confirm: 'confirmed',
+    shopper_cancel: 'cancel_requested',
+    reminder_sent: 'reminded',
+  },
+  reminded: {
+    shopper_confirm: 'confirmed',
+    shopper_cancel: 'cancel_requested',
+    timeout: 'unconfirmed',
+  },
   confirmed: {},
   cancel_requested: {},
   skipped: {},
-  unconfirmed: { shopper_confirm: 'confirmed', shopper_cancel: 'cancel_requested' },
+  unconfirmed: {
+    shopper_confirm: 'confirmed',
+    shopper_cancel: 'cancel_requested',
+  },
 };
 
-/** Returns the next state, or null if the event is not allowed in this state (ignored safely). */
+/**
+ * Computes the next valid COD flow state for a given state and event.
+ *
+ * @param state - Current persisted state of the COD flow.
+ * @param event - Inbound event attempting to advance the flow.
+ * @returns The target {@link CodState}, or `null` if the transition is not permitted (safe no-op).
+ */
 export function nextState(state: CodState, event: CodEvent): CodState | null {
-  return table[state]?.[event] ?? null;
+  return TRANSITION_TABLE[state]?.[event] ?? null;
 }
 
-export const isClosed = (s: CodState) => s === 'confirmed' || s === 'cancel_requested' || s === 'skipped';
+/**
+ * Indicates whether a COD flow has reached a terminal state.
+ *
+ * @param state - State to inspect.
+ * @returns `true` for `confirmed`, `cancel_requested`, or `skipped`.
+ */
+export function isClosed(state: CodState): boolean {
+  return state === 'confirmed' || state === 'cancel_requested' || state === 'skipped';
+}
