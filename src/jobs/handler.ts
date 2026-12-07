@@ -241,6 +241,9 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
 }
 
 async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
+  // Log that a Meta event has been received by the worker
+  d.log.info('processing meta webhook event in worker');
+
   for (const reply of readButtonReplies(body)) {
     const result = await d.cod.onButtonReply(reply);
     d.log.info({ result }, 'button reply handled');
@@ -303,6 +306,26 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
           },
           'failed to send audio error fallback reply',
         );
+      }
+    }
+  }
+
+  // NEW: Handle regular text messages so we can test End-to-End
+  if (isRecord(body) && Array.isArray(body.entry)) {
+    for (const entry of body.entry) {
+      if (isRecord(entry) && Array.isArray(entry.changes)) {
+        for (const change of entry.changes) {
+          if (isRecord(change) && isRecord(change.value) && Array.isArray(change.value.messages)) {
+            for (const msg of change.value.messages) {
+              if (isRecord(msg) && msg.type === 'text' && isRecord(msg.text) && typeof msg.text.body === 'string') {
+                d.log.info({ from: msg.from, text: msg.text.body }, 'Incoming text message received');
+                
+                // Send a quick reply back to the user to prove E2E works
+                await d.wa.sendText(String(msg.from), 'Hello! Aapka message Fareeq AI ko mil gaya hai. System is working perfectly! 🚀');
+              }
+            }
+          }
+        }
       }
     }
   }
