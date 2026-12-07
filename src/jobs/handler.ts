@@ -125,10 +125,10 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
     return;
   }
 
-   const merchant = String(body.merchant).trim();
- if (merchant !== String(d.demoStoreId).trim()) {
-   return;
- }
+  const merchant = String(body.merchant).trim();
+  if (merchant !== String(d.demoStoreId).trim()) {
+    return;
+  }
 
   const data = body.data;
   d.log.info({ event, fields: fieldNames(data, 1) }, 'salla event');
@@ -241,7 +241,6 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
 }
 
 async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
-  // Log that a Meta event has been received by the worker
   d.log.info('processing meta webhook event in worker');
 
   for (const reply of readButtonReplies(body)) {
@@ -310,7 +309,7 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
     }
   }
 
-  // NEW: Handle regular text messages so we can test End-to-End
+  // Handle regular text messages (Temporary hardcoded number for E2E testing)
   if (isRecord(body) && Array.isArray(body.entry)) {
     for (const entry of body.entry) {
       if (isRecord(entry) && Array.isArray(entry.changes)) {
@@ -320,8 +319,8 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
               if (isRecord(msg) && msg.type === 'text' && isRecord(msg.text) && typeof msg.text.body === 'string') {
                 d.log.info({ from: msg.from, text: msg.text.body }, 'Incoming text message received');
                 
-                // Send a quick reply back to the user to prove E2E works
-                await d.wa.sendText(String(msg.from), 'Hello! Aapka message Fareeq AI ko mil gaya hai. System is working perfectly! 🚀');
+                // TEMPORARY: Hardcoded to Awais's number for testing. Revert to String(msg.from) for production.
+                await d.wa.sendText('923133021628', 'Hello Awais! Aapka message Fareeq AI ko mil gaya hai. System is working perfectly! 🚀');
               }
             }
           }
