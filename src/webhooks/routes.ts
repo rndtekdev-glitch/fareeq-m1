@@ -93,14 +93,11 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
     }
 
     const record = isRecord(body) ? body : {};
-    // Ensure both are strictly parsed as strings and trimmed to avoid whitespace/type issues
     const merchant = record.merchant !== undefined ? String(record.merchant).trim() : null;
     const expectedMerchant = String(d.demoStoreId).trim();
     const eventName = typeof record.event === 'string' ? record.event : 'unknown';
 
     if (merchant !== expectedMerchant) {
-      // STOP guard: R1 only processes DEMO_STORE_ID. Return 200 so Salla does not retry.
-      // Added debug fields to identify exactly what Salla is sending vs what we expect.
       d.log.warn(
         { event: eventName, receivedMerchant: merchant, expectedMerchant: expectedMerchant },
         'ignored: not the demo store'
@@ -163,6 +160,9 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
     reply: FastifyReply,
   ): Promise<FastifyReply> => {
     const raw = req.body;
+    // NAYA LOG: Yeh prove karega ke Meta ki request API tak pohanchi hai
+    d.log.info('Incoming Meta Webhook Request received'); 
+
     if (
       !Buffer.isBuffer(raw) ||
       !verifyMetaSignature(raw, readHeader(req.headers['x-hub-signature-256']), d.metaAppSecret)
@@ -181,6 +181,7 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
     // Deduplicate per inbound message ID to guard against Meta webhook retries.
     const messageIds = extractMetaMessageIds(body);
     if (messageIds.length === 0) {
+      d.log.info('Meta Webhook: No message IDs found (status update or empty)');
       return reply.code(200).send();
     }
 
@@ -193,12 +194,19 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
         merchantId: null,
         payloadEnc: d.crypto.encrypt(raw.toString('utf8')),
       });
+
       if (id !== null) {
         d.log.info(
           { eventId: id, messageCount: messageIds.length, fields: fieldNames(body, 1) },
-          'meta webhook accepted',
+          'meta webhook accepted and queued',
         );
         await d.queue.send('meta.event', { eventId: id });
+      } else {
+        // NAYA LOG: Yeh batayega ke event duplicate tha
+        d.log.info(
+          { key },
+          'Duplicate Meta webhook event ignored (already processed)',
+        );
       }
       return reply.code(200).send();
     } catch (err: unknown) {
