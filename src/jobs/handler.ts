@@ -309,7 +309,7 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
     }
   }
 
-  // Handle regular text messages (Temporary hardcoded number for E2E testing)
+  // Handle regular text messages (Production Ready)
   if (isRecord(body) && Array.isArray(body.entry)) {
     for (const entry of body.entry) {
       if (isRecord(entry) && Array.isArray(entry.changes)) {
@@ -319,8 +319,8 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
               if (isRecord(msg) && msg.type === 'text' && isRecord(msg.text) && typeof msg.text.body === 'string') {
                 d.log.info({ from: msg.from, text: msg.text.body }, 'Incoming text message received');
                 
-                // TEMPORARY: Hardcoded to Awais's number for testing. Revert to String(msg.from) for production.
-                await d.wa.sendText('923133021628', 'Hello Awais! Aapka message Fareeq AI ko mil gaya hai. System is working perfectly! 🚀');
+                // Reply dynamically to the sender (Salla review team or real customer)
+                await d.wa.sendText(String(msg.from), 'Hello! Aapka message Fareeq AI ko mil gaya hai. System is working perfectly! 🚀');
               }
             }
           }
