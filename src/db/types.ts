@@ -74,6 +74,15 @@ export interface CodFlowTransitionExtra {
   closed?: boolean;
 }
 
+/** Input payload for creating a new action request (e.g., human handoff). */
+export interface NewActionRequest {
+  storeId: number;
+  agentId: string;
+  tool: string;
+  risk: string;
+  reason: string;
+}
+
 /** Structured audit log entry. Must never contain raw tokens or unencrypted PII. */
 export interface AuditEntry {
   storeId: number | null;
@@ -173,8 +182,13 @@ export interface Repo {
   getStoreAgents(storeId: number): Promise<StoreAgent[]>;
   /** Enables or disables an agent for a store. */
   toggleStoreAgent(storeId: number, agentId: string, enabled: boolean): Promise<boolean>;
+  
   /** Lists pending action requests awaiting merchant approval. */
   getPendingApprovals(storeId: number): Promise<PendingApproval[]>;
+  
+  /** Creates a new action request (e.g., human handoff) in the pending queue. */
+  createActionRequest(req: NewActionRequest): Promise<void>;
+
   /** Records a merchant approval or rejection decision atomically inside a transaction. */
   decideApproval(
     storeId: number,

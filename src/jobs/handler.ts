@@ -14,7 +14,6 @@ import {
 
 const DEFAULT_FALLBACK_PHONE = '966500000000';
 
-/** Dependencies injected into {@link createJobHandler}. */
 export interface HandlerDeps {
   repo: Repo;
   crypto: FieldCrypto;
@@ -36,9 +35,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isAuthorizeData(value: unknown): value is SallaAuthorizeData {
-  if (!isRecord(value)) {
-    return false;
-  }
+  if (!isRecord(value)) return false;
   return (
     typeof value.access_token === 'string' &&
     typeof value.refresh_token === 'string' &&
@@ -47,56 +44,34 @@ function isAuthorizeData(value: unknown): value is SallaAuthorizeData {
 }
 
 function readOrderStatusName(data: unknown): string {
-  if (!isRecord(data)) {
-    return '';
-  }
+  if (!isRecord(data)) return '';
   const status = data.status;
-  if (isRecord(status) && typeof status.name === 'string') {
-    return status.name;
-  }
-  if (typeof status === 'string') {
-    return status;
-  }
+  if (isRecord(status) && typeof status.name === 'string') return status.name;
+  if (typeof status === 'string') return status;
   return '';
 }
 
 function readCustomerMobile(data: unknown): string {
-  if (!isRecord(data) || !isRecord(data.customer)) {
-    return DEFAULT_FALLBACK_PHONE;
-  }
+  if (!isRecord(data) || !isRecord(data.customer)) return DEFAULT_FALLBACK_PHONE;
   const mobile = data.customer.mobile;
   return typeof mobile === 'string' && mobile.length > 0 ? mobile : DEFAULT_FALLBACK_PHONE;
 }
 
 function readCustomerFirstName(data: unknown): string {
-  if (!isRecord(data) || !isRecord(data.customer)) {
-    return 'Customer';
-  }
+  if (!isRecord(data) || !isRecord(data.customer)) return 'Customer';
   const firstName = data.customer.first_name;
   return typeof firstName === 'string' && firstName.length > 0 ? firstName : 'Customer';
 }
 
 function readOptionalId(data: unknown): string | number | undefined {
-  if (!isRecord(data)) {
-    return undefined;
-  }
+  if (!isRecord(data)) return undefined;
   return typeof data.id === 'string' || typeof data.id === 'number' ? data.id : undefined;
 }
 
-/**
- * Creates the background worker job handler for queued Salla and Meta webhook events.
- * Decrypts stored webhook payloads, enforces the `demoStoreId` isolation guard,
- * and marks processed events idempotently.
- *
- * @param d - Service and repository dependencies.
- * @returns Async {@link JobHandler} compatible with `pg-boss` and `InlineQueue`.
- */
 export function createJobHandler(d: HandlerDeps): JobHandler {
   return async (name: JobName, { eventId }: JobData): Promise<void> => {
     const ev = await d.repo.getEvent(eventId);
-    if (!ev || ev.status !== 'received') {
-      return;
-    }
+    if (!ev || ev.status !== 'received') return;
 
     try {
       const body: unknown = JSON.parse(d.crypto.decrypt(ev.payloadEnc));
@@ -107,44 +82,25 @@ export function createJobHandler(d: HandlerDeps): JobHandler {
       }
       await d.repo.markEvent(eventId, 'processed');
     } catch (err: unknown) {
-      d.log.error(
-        {
-          eventId,
-          event: ev.event,
-          errorName: err instanceof Error ? err.name : 'UnknownError',
-        },
-        'job failed',
-      );
+      d.log.error({ eventId, event: ev.event, errorName: err instanceof Error ? err.name : 'UnknownError' }, 'job failed');
       throw err;
     }
   };
 }
 
 async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promise<void> {
-  if (!isRecord(body)) {
-    return;
-  }
-
+  if (!isRecord(body)) return;
   const merchant = String(body.merchant).trim();
-  if (merchant !== String(d.demoStoreId).trim()) {
-    return;
-  }
+  if (merchant !== String(d.demoStoreId).trim()) return;
 
   const data = body.data;
   d.log.info({ event, fields: fieldNames(data, 1) }, 'salla event');
 
   if (event === 'app.store.authorize') {
-    if (!isAuthorizeData(data)) {
-      throw new Error('Invalid app.store.authorize payload');
-    }
+    if (!isAuthorizeData(data)) throw new Error('Invalid app.store.authorize payload');
     const store = await d.repo.upsertStore(merchant);
     await d.tokens.saveFromAuthorize(store.id, data);
-    await d.repo.audit({
-      storeId: store.id,
-      actor: 'system',
-      action: 'app.store.authorize',
-      result: 'tokens_saved',
-    });
+    await d.repo.audit({ storeId: store.id, actor: 'system', action: 'app.store.authorize', result: 'tokens_saved' });
     d.log.info({ event, merchant }, 'tokens saved');
     return;
   }
@@ -157,85 +113,48 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
 
   if (event === 'app.uninstalled') {
     await d.repo.setStoreStatus(store.id, 'uninstalled');
-    await d.repo.audit({
-      storeId: store.id,
-      actor: 'system',
-      action: 'app.uninstalled',
-      result: 'store_marked',
-    });
+    await d.repo.audit({ storeId: store.id, actor: 'system', action: 'app.uninstalled', result: 'store_marked' });
     return;
   }
 
   if (event === 'order.created') {
-    if (store.status !== 'active') {
-      return;
-    }
+    if (store.status !== 'active') return;
     const result = await d.cod.onOrderCreated(store.id, data);
     d.log.info({ event, result }, 'order.created handled');
     return;
   }
 
   if (event === 'order.status.updated') {
-    if (store.status !== 'active') {
-      return;
-    }
+    if (store.status !== 'active') return;
     const newStatus = readOrderStatusName(data).toLowerCase();
     if (newStatus === 'delivered' || newStatus === 'completed') {
       const orderId = readOptionalId(data);
       d.log.info({ event, orderId }, 'order delivered, sending L1 thank-you template');
-
       const phone = readCustomerMobile(data);
       try {
         await d.wa.sendText(phone, 'شكراً لطلبك من متجرنا! نتمنى أن تعجبك مشترياتك.');
-        await d.repo.audit({
-          storeId: store.id,
-          actor: 'agent:l1-thank-you',
-          action: 'order.delivered.thank_you',
-          result: 'success',
-        });
+        await d.repo.audit({ storeId: store.id, actor: 'agent:l1-thank-you', action: 'order.delivered.thank_you', result: 'success' });
         d.log.info({ event, storeId: store.id }, 'L1 thank-you message sent');
       } catch (err: unknown) {
-        d.log.warn(
-          {
-            event,
-            storeId: store.id,
-            errorName: err instanceof Error ? err.name : 'UnknownError',
-          },
-          'failed to send L1 message (recipient may not be on allowlist)',
-        );
+        d.log.warn({ event, storeId: store.id, errorName: err instanceof Error ? err.name : 'UnknownError' }, 'failed to send L1 message');
       }
     }
     return;
   }
 
   if (event === 'abandoned.cart' || event === 'cart.abandoned') {
-    if (store.status !== 'active') {
-      return;
-    }
+    if (store.status !== 'active') return;
     const cartId = readOptionalId(data);
     d.log.info({ event, cartId }, 'abandoned cart detected, initiating recovery flow');
-
     const phone = readCustomerMobile(data);
     const customerName = readCustomerFirstName(data);
     try {
       const msg = `مرحباً ${customerName}، لقد تركت بعض المنتجات في سلة التسوق الخاصة بك. هل تريد إكمال طلبك؟`;
       await d.wa.sendText(phone, msg);
-      await d.repo.audit({
-        storeId: store.id,
-        actor: 'agent:r2-cart',
-        action: 'cart.recovery.sent',
-        result: 'success',
-      });
+      await d.repo.audit({ storeId: store.id, actor: 'agent:r2-cart', action: 'cart.recovery.sent', result: 'success' });
       d.log.info({ event, storeId: store.id, cartId }, 'cart recovery message sent');
     } catch (err: unknown) {
-      d.log.warn(
-        {
-          event,
-          storeId: store.id,
-          errorName: err instanceof Error ? err.name : 'UnknownError',
-        },
-        'failed to send cart recovery message (recipient may not be on allowlist)',
-      );
+      d.log.warn({ event, storeId: store.id, errorName: err instanceof Error ? err.name : 'UnknownError' }, 'failed to send cart recovery message');
     }
   }
 }
@@ -252,64 +171,55 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
     try {
       d.log.info({ messageId: audio.messageId }, 'audio message received, downloading');
       const buffer = await d.wa.downloadMedia(audio.audioId);
-
-      d.log.info(
-        { messageId: audio.messageId, byteLength: buffer.length },
-        'audio downloaded, transcribing',
-      );
+      d.log.info({ messageId: audio.messageId, byteLength: buffer.length }, 'audio downloaded, transcribing');
+      
       const transcribedText = await transcribeAudio(buffer, d.log);
-
       const intentData = await parseIntent(transcribedText, d.log);
-      d.log.info(
-        {
-          messageId: audio.messageId,
-          intent: intentData.intent,
-          confidence: intentData.confidence,
-        },
-        'voice intent parsed',
-      );
+      
+      d.log.info({ messageId: audio.messageId, intent: intentData.intent, confidence: intentData.confidence }, 'voice intent parsed');
 
       let replyMsg = `مرحباً، استلمت رسالتك الصوتية:\n"${transcribedText}"\n\n`;
+      
       if (intentData.intent === 'sales_today') {
-        replyMsg +=
-          '📊 مبيعات اليوم: 1,500 ريال (بيانات تجريبية)\nToday\'s Sales: 1,500 SAR (Mock Data)';
+        replyMsg += '📊 مبيعات اليوم: 1,500 ريال (بيانات تجريبية)\nToday\'s Sales: 1,500 SAR (Mock Data)';
       } else if (intentData.intent === 'pending_orders') {
-        replyMsg +=
-          '📦 لديك 5 طلبات بحاجة للتأكيد (بيانات تجريبية).\nYou have 5 pending orders (Mock Data).';
+        replyMsg += '📦 لديك 5 طلبات بحاجة للتأكيد (بيانات تجريبية).\nYou have 5 pending orders (Mock Data).';
       } else if (intentData.intent === 'talk_to_human') {
-        replyMsg +=
-          'جاري تحويلك إلى أحد موظفينا، يرجى الانتظار قليلاً. (Transferring you to a human agent...)\n';
-        d.log.info({ messageId: audio.messageId }, 'human handoff triggered for team inbox');
+        replyMsg += 'جاري تحويلك إلى أحد موظفينا، يرجى الانتظار قليلاً. (Transferring you to a human agent...)\n';
+        
+        // Persist handoff request to Database for Dashboard visibility
+        try {
+          const store = await d.repo.getStoreByMerchant(String(d.demoStoreId));
+          if (store) {
+            await d.repo.createActionRequest({
+              storeId: store.id,
+              agentId: 'human-handoff-agent',
+              tool: 'escalate_to_human',
+              risk: 'high',
+              reason: `Customer requested human agent. Voice transcript: "${transcribedText}"`
+            });
+            d.log.info({ messageId: audio.messageId }, 'human handoff saved to DB');
+          }
+        } catch (dbErr) {
+          d.log.error({ err: dbErr, messageId: audio.messageId }, 'Failed to save human handoff to DB');
+        }
       } else {
-        replyMsg +=
-          'عذراً، لم أفهم طلبك. جرب أن تسأل عن "المبيعات" أو "الطلبات المعلقة".\nSorry, I didn\'t understand. Try asking about "sales" or "pending orders".';
+        replyMsg += 'عذراً، لم أفهم طلبك. جرب أن تسأل عن "المبيعات" أو "الطلبات المعلقة".\nSorry, I didn\'t understand. Try asking about "sales" or "pending orders".';
       }
 
       await d.wa.sendText(audio.from, replyMsg);
       d.log.info({ messageId: audio.messageId }, 'audio reply sent');
     } catch (err: unknown) {
-      d.log.error(
-        {
-          messageId: audio.messageId,
-          errorName: err instanceof Error ? err.name : 'UnknownError',
-        },
-        'failed to process audio message',
-      );
+      d.log.error({ messageId: audio.messageId, errorName: err instanceof Error ? err.name : 'UnknownError' }, 'failed to process audio message');
       try {
         await d.wa.sendText(audio.from, 'عذراً، حدث خطأ أثناء معالجة رسالتك الصوتية.');
       } catch (replyErr: unknown) {
-        d.log.warn(
-          {
-            messageId: audio.messageId,
-            errorName: replyErr instanceof Error ? replyErr.name : 'UnknownError',
-          },
-          'failed to send audio error fallback reply',
-        );
+        d.log.warn({ messageId: audio.messageId, errorName: replyErr instanceof Error ? replyErr.name : 'UnknownError' }, 'failed to send audio error fallback reply');
       }
     }
   }
 
-  // Handle regular text messages (Production Ready)
+  // Handle regular text messages
   if (isRecord(body) && Array.isArray(body.entry)) {
     for (const entry of body.entry) {
       if (isRecord(entry) && Array.isArray(entry.changes)) {
@@ -317,10 +227,30 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
           if (isRecord(change) && isRecord(change.value) && Array.isArray(change.value.messages)) {
             for (const msg of change.value.messages) {
               if (isRecord(msg) && msg.type === 'text' && isRecord(msg.text) && typeof msg.text.body === 'string') {
+                const textBody = msg.text.body.toLowerCase();
                 d.log.info({ from: msg.from, text: msg.text.body }, 'Incoming text message received');
                 
-                // Reply dynamically to the sender (Salla review team or real customer)
-                await d.wa.sendText(String(msg.from), 'Hello! Aapka message Fareeq AI ko mil gaya hai. System is working perfectly! 🚀');
+                // Check for human handoff intent in text
+                if (textBody.includes('human') || textBody.includes('agent') || textBody.includes('انسان') || textBody.includes('موظف')) {
+                  await d.wa.sendText(String(msg.from), 'جاري تحويلك إلى أحد موظفينا... (Transferring you to a human agent...)');
+                  try {
+                    const store = await d.repo.getStoreByMerchant(String(d.demoStoreId));
+                    if (store) {
+                      await d.repo.createActionRequest({
+                        storeId: store.id,
+                        agentId: 'human-handoff-agent',
+                        tool: 'escalate_to_human',
+                        risk: 'high',
+                        reason: `Customer requested human agent via text: "${msg.text.body}"`
+                      });
+                      d.log.info({ from: msg.from }, 'text human handoff saved to DB');
+                    }
+                  } catch (dbErr) {
+                    d.log.error({ err: dbErr, from: msg.from }, 'Failed to save text handoff to DB');
+                  }
+                } else {
+                  await d.wa.sendText(String(msg.from), 'Hello! Aapka message Fareeq AI ko mil gaya hai. System is working perfectly! 🚀');
+                }
               }
             }
           }
