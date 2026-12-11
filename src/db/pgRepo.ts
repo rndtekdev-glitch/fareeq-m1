@@ -316,12 +316,28 @@ export class PgRepo implements Repo {
   }
 
   // NEW METHOD: Create action request for human handoff or AI approvals
-  async createActionRequest(req: NewActionRequest): Promise<void> {
+    async createActionRequest(req: NewActionRequest): Promise<void> {
     try {
+      // Generate a unique idempotency key
+      const idempotencyKey = `handoff_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+      
+      // Convert the reason string into a Buffer for the input_enc column
+      const inputEnc = Buffer.from(JSON.stringify({ reason: req.reason, raw: req }));
+
       await this.pool.query(
-        `INSERT INTO action_requests (store_id, agent_id, tool, risk, reason, status)
-         VALUES ($1, $2, $3, $4, $5, 'pending')`,
-        [req.storeId, req.agentId, req.tool, req.risk, req.reason],
+        `INSERT INTO action_requests (
+          store_id, agent_id, tool, input_enc, risk, idempotency_key, channel, requested_by, status
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')`,
+        [
+          req.storeId, 
+          req.agentId, 
+          req.tool, 
+          inputEnc, 
+          req.risk, 
+          idempotencyKey, 
+          'whatsapp', 
+          'customer'
+        ],
       );
     } catch (err: unknown) {
       this.logError('createActionRequest', err, { storeId: req.storeId });
