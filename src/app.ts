@@ -28,12 +28,6 @@ export interface AppServices {
 /**
  * Instantiates the shared encryption, OAuth token, API client, COD workflow,
  * and worker job-handler services used by the worker process and test suites.
- *
- * @param cfg - Validated application configuration.
- * @param repo - Persistence repository ({@link PgRepo} or {@link MemoryRepo}).
- * @param log - Structured Pino logger.
- * @param http - Optional HTTP overrides (for fake fetch injection in tests).
- * @returns Initialized {@link AppServices} bundle.
  */
 export function buildServices(
   cfg: Config,
@@ -92,14 +86,7 @@ export function buildServices(
  * 1. Health probe (`/health`)
  * 2. Webhook ingestion (`/webhook/*` and `/webhooks/*`) with raw-body parsing
  * 3. Merchant dashboard REST API (`/app-api/v1/*`)
- * 4. Static embedded UI assets (`public/`)
- *
- * @param cfg - Validated application configuration.
- * @param repo - Persistence repository.
- * @param queue - Job queue for webhook handoff.
- * @param log - Structured Pino logger.
- * @param crypto - Field-level encryption helper for webhook payload storage.
- * @returns Configured {@link FastifyInstance} ready to listen or inject requests.
+ * 4. Static embedded UI assets (`public/`) with index.html fallback
  */
 export async function buildApp(
   cfg: Config,
@@ -127,6 +114,7 @@ export async function buildApp(
       });
     });
 
+    // Register App API routes
     await app.register(
       async (scope): Promise<void> => {
         await appApiRoutes(scope, repo, log);
@@ -135,9 +123,11 @@ export async function buildApp(
     );
 
     // Register static Merchant UI assets last.
+    // Added 'index' to ensure root '/' serves index.html
     await app.register(fastifyStatic, {
       root: path.join(process.cwd(), 'public'),
       prefix: '/',
+      index: ['index.html'], 
     });
 
     return app;
