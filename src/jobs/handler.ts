@@ -68,6 +68,9 @@ function readOptionalId(data: unknown): string | number | undefined {
   return typeof data.id === 'string' || typeof data.id === 'number' ? data.id : undefined;
 }
 
+/**
+ * Creates the background worker job handler.
+ */
 export function createJobHandler(d: HandlerDeps): JobHandler {
   return async (name: JobName, { eventId }: JobData): Promise<void> => {
     const ev = await d.repo.getEvent(eventId);
@@ -107,7 +110,7 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
 
   const store = await d.repo.getStoreByMerchant(merchant);
   if (!store) {
-    d.log.warn({ event }, 'event for unknown store (authorize not received yet)');
+    d.log.warn({ event }, 'event for unknown store');
     return;
   }
 
@@ -167,6 +170,7 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
     d.log.info({ result }, 'button reply handled');
   }
 
+  // Handle Voice Notes
   for (const audio of readAudioMessages(body)) {
     try {
       d.log.info({ messageId: audio.messageId }, 'audio message received, downloading');
@@ -187,7 +191,7 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
       } else if (intentData.intent === 'talk_to_human') {
         replyMsg += 'جاري تحويلك إلى أحد موظفينا، يرجى الانتظار قليلاً. (Transferring you to a human agent...)\n';
         
-        // Persist handoff request to Database for Dashboard visibility
+        // 1. Save to DB FIRST
         try {
           const store = await d.repo.getStoreByMerchant(String(d.demoStoreId));
           if (store) {
@@ -198,28 +202,29 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
               risk: 'high',
               reason: `Customer requested human agent. Voice transcript: "${transcribedText}"`
             });
-            d.log.info({ messageId: audio.messageId }, 'human handoff saved to DB');
+            d.log.info({ messageId: audio.messageId }, 'voice human handoff saved to DB');
           }
         } catch (dbErr) {
-          d.log.error({ err: dbErr, messageId: audio.messageId }, 'Failed to save human handoff to DB');
+          d.log.error({ err: dbErr, messageId: audio.messageId }, 'Failed to save voice handoff to DB');
         }
       } else {
         replyMsg += 'عذراً، لم أفهم طلبك. جرب أن تسأل عن "المبيعات" أو "الطلبات المعلقة".\nSorry, I didn\'t understand. Try asking about "sales" or "pending orders".';
       }
 
-      await d.wa.sendText(audio.from, replyMsg);
-      d.log.info({ messageId: audio.messageId }, 'audio reply sent');
+      // 2. Try sending WhatsApp Message
+      try {
+        await d.wa.sendText(audio.from, replyMsg);
+        d.log.info({ messageId: audio.messageId }, 'audio reply sent');
+      } catch (waErr) {
+        d.log.error({ err: waErr, messageId: audio.messageId }, 'WhatsApp send failed but DB is updated');
+      }
+
     } catch (err: unknown) {
       d.log.error({ messageId: audio.messageId, errorName: err instanceof Error ? err.name : 'UnknownError' }, 'failed to process audio message');
-      try {
-        await d.wa.sendText(audio.from, 'عذراً، حدث خطأ أثناء معالجة رسالتك الصوتية.');
-      } catch (replyErr: unknown) {
-        d.log.warn({ messageId: audio.messageId, errorName: replyErr instanceof Error ? replyErr.name : 'UnknownError' }, 'failed to send audio error fallback reply');
-      }
     }
   }
 
-  // Handle regular text messages
+  // Handle Text Messages
   if (isRecord(body) && Array.isArray(body.entry)) {
     for (const entry of body.entry) {
       if (isRecord(entry) && Array.isArray(entry.changes)) {
@@ -230,9 +235,10 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
                 const textBody = msg.text.body.toLowerCase();
                 d.log.info({ from: msg.from, text: msg.text.body }, 'Incoming text message received');
                 
-                // Check for human handoff intent in text
-                if (textBody.includes('human') || textBody.includes('agent') || textBody.includes('انسان') || textBody.includes('موظف')) {
-                  await d.wa.sendText(String(msg.from), 'جاري تحويلك إلى أحد موظفينا... (Transferring you to a human agent...)');
+                const isHandoff = textBody.includes('human') || textBody.includes('agent') || textBody.includes('انسان') || textBody.includes('موظف');
+
+                if (isHandoff) {
+                  // 1. Save to DB FIRST
                   try {
                     const store = await d.repo.getStoreByMerchant(String(d.demoStoreId));
                     if (store) {
@@ -248,8 +254,21 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
                   } catch (dbErr) {
                     d.log.error({ err: dbErr, from: msg.from }, 'Failed to save text handoff to DB');
                   }
+
+                  // 2. Try sending WhatsApp Message
+                  try {
+                    await d.wa.sendText(String(msg.from), 'جاري تحويلك إلى أحد موظفينا... (Transferring you to a human agent...)');
+                  } catch (waErr) {
+                    d.log.error({ err: waErr, from: msg.from }, 'WhatsApp send failed but DB is updated');
+                  }
+
                 } else {
-                  await d.wa.sendText(String(msg.from), 'Hello! Aapka message Fareeq AI ko mil gaya hai. System is working perfectly! 🚀');
+                  // Generic Reply
+                  try {
+                    await d.wa.sendText(String(msg.from), 'Hello! Aapka message Fareeq AI ko mil gaya hai. System is working perfectly! 🚀');
+                  } catch (waErr) {
+                    d.log.error({ err: waErr, from: msg.from }, 'Failed to send generic reply');
+                  }
                 }
               }
             }
