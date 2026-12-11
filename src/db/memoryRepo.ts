@@ -4,6 +4,7 @@ import type {
   AuditEntry,
   CodFlowRow,
   CodFlowTransitionExtra,
+  NewActionRequest,
   NewCodFlow,
   NewWebhookEvent,
   PendingApproval,
@@ -41,6 +42,16 @@ const DEFAULT_AGENTS: ReadonlyArray<Omit<StoreAgent, 'enabled'>> = [
     id: 'l1-low-stock',
     name: 'Low Stock Alert',
     description: 'Notifies the merchant when a product stock falls below 5.',
+  },
+  {
+    id: 'r4-voice-ai',
+    name: 'Voice AI Agent',
+    description: 'Understands Arabic voice notes and provides AI responses.',
+  },
+  {
+    id: 'r5-human-handoff',
+    name: 'Human Handoff Agent',
+    description: 'Routes complex customer requests to your human staff.',
   },
 ];
 
@@ -253,6 +264,21 @@ export class MemoryRepo implements Repo {
         ({ status: _status, decidedBy: _decidedBy, ...approval }): PendingApproval =>
           approval,
       );
+  }
+
+  /** @inheritdoc */
+  async createActionRequest(req: NewActionRequest): Promise<void> {
+    const id = `req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    this.approvals.set(id, {
+      id,
+      store_id: req.storeId,
+      agent_id: req.agentId,
+      tool: req.tool,
+      risk: req.risk,
+      reason: req.reason,
+      created_at: new Date(),
+      status: 'pending',
+    });
   }
 
   /** @inheritdoc */
