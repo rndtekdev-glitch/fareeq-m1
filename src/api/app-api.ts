@@ -110,6 +110,33 @@ export async function appApiRoutes(
         log.warn({ route: request.url }, 'app-api rejected: missing bearer token');
         return reply.status(401).send({ error: 'Missing token' });
       }
+  // Dashboard API Endpoint
+  app.get('/dashboard', async (req, reply) => {
+    try {
+      const demoStoreId = process.env.DEMO_STORE_ID || '1588526893'; // Aapka demo store ID
+      const store = await repo.getStoreByMerchant(demoStoreId);
+      
+      if (!store) {
+        return reply.code(404).send({ error: 'Demo store not found. Install app first.' });
+      }
+
+      const [agents, approvals, staffCallList] = await Promise.all([
+        repo.getStoreAgents(store.id),
+        repo.getPendingApprovals(store.id),
+        repo.getStaffCallList(store.id),
+      ]);
+
+      return {
+        storeId: store.id,
+        agents,
+        approvals,
+        staffCallList,
+      };
+    } catch (err) {
+      req.log.error({ err }, 'Failed to fetch dashboard data');
+      return reply.code(500).send({ error: 'Internal Server Error' });
+    }
+  });
       // Demo store binding for R1; production must verify signed session/JWT claims.
       request.storeId = DEMO_STORE_ID;
     } catch (err: unknown) {
