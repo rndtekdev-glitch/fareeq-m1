@@ -233,6 +233,9 @@ Meta / WhatsApp, QA	Ekremah
 Documentation and review	Maria, Sameen
 Decisions, company accounts	CEO (Sir Ali)
 
+##  Webhook railway
+https://fareeq-m1-production-0b086471.up.railway.app/webhook/salla
+
 Support: support@rndtek.co.uk
 
 Version 0.1, 18 December 2026. Maintained by RNDTEK.
