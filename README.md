@@ -1,152 +1,238 @@
-# Fareeq — R1 COD Confirmation Agent (Milestone M1)
+Fareeq AI (فريق AI)
 
-Fareeq confirms cash-on-delivery (COD) orders on WhatsApp for Salla merchants.
-This repo is **R1 only**, and **M1** is the thin CEO demo:
+An AI Revenue Team for Salla merchants. Built by RNDTEK.
 
-> Salla demo store COD order → `order.created` webhook (signature verified) → WhatsApp **Confirm / Cancel**
-> buttons from the Meta **test** number → shopper taps → order tagged in Salla.
+Website: https://fareeq-website.vercel.app/
+Support: support@rndtek.co.uk
+Salla app type: Communication App (Public App), Easy Mode OAuth
+Status: submitted for Salla review. WhatsApp is in Meta Sandbox mode. See Current status.
 
-> **STOP — safety rules built into the code**
-> - `APP_MODE=production` refuses to start. R1 is demo-store only.
-> - Webhooks from any store other than `DEMO_STORE_ID` are ignored (answered 200, nothing stored).
-> - WhatsApp sends only to numbers on `WA_TEST_RECIPIENT_ALLOWLIST`. Everything else is blocked and logged.
-> - Cancel never cancels an order. It only adds the tag `COD-cancel-requested` (approval queue comes in M2).
-> - Logs show field **names**, never values. Payloads and phone numbers are stored encrypted.
+Markers in this file: [CONFIRM] means the detail must be checked against the repository or the running system and filled in. Nothing marked this way is claimed as fact.
 
-## 1. What you need on your laptop
+Table of contents
+What Fareeq AI does
+Current status
+Architecture
+Tech stack
+Repository layout
+Configuration and environment variables
+Running locally
+Deployment
+Salla integration
+Meta WhatsApp integration
+Data flows
+Security and privacy
+Known limitations
+Troubleshooting
+Documentation index
+Team and contact
+What Fareeq AI does
 
-- Node.js 22+ and npm
-- Docker Desktop (for Postgres) — or any Postgres 16
-- A tunnel: `cloudflared` (recommended) or `ngrok`
-- Claude Code (optional, to work on the repo)
-- Access to: Salla Partner Portal (CEO account) with the **demo store**, and a Meta developer app with the WhatsApp **test number**
+Salla merchants lose revenue through missed COD confirmations, slow follow-ups and manual customer support. Fareeq AI is an AI revenue team that acts on store events and talks to the merchant's customers on WhatsApp. The dashboard presents five AI agents.
 
-## 2. First-time setup
+Working and tested today:
 
-```bash
-git clone <your-remote> fareeq   # or unzip the delivered archive
-cd fareeq
+Capability	What it does
+WhatsApp COD confirmation	A cash-on-delivery order on Salla triggers a WhatsApp message with Confirm and Cancel buttons. The customer's answer is synced back to the Salla order as a tag.
+Voice AI (Arabic / English)	A customer's WhatsApp voice note is transcribed with Groq. Fareeq AI replies in Arabic or English.
+Human handoff	The AI detects when a customer needs a person and saves a handoff request in the database.
+
+Anything not listed above is not part of the tested product.
+
+Current status
+Area	Status
+Salla Communication App	Submitted for Salla review. Salla has requested a technical demo meeting.
+Previous Salla app (General App, Custom Mode OAuth)	Kept as a backup and rollback. Not deleted.
+Meta WhatsApp	New Meta app created, WABA subscribed, webhooks working. Sandbox mode.
+Core flows	COD confirmation, Voice AI and human handoff tested and demo-ready.
+Backend	Deployed on Railway with PostgreSQL.
+Dashboard	Next.js UI is live, but live data binding is not working yet (see Known limitations).
+Landing page	Deployed on Vercel.
+Architecture
+Railway
+signed webhooks
+signed webhooks
+send messages
+audio
+text
+order tags
+GET /app-api/v1/dashboard
+Salla store and API
+Customer on WhatsApp
+Merchant staff
+Fastify API
+Worker
+PostgreSQL
+Next.js dashboard served from the public folder
+Meta WhatsApp Cloud API
+Groq voice transcription
+Vercel landing page
+
+How it works:
+
+Salla and Meta send signed webhooks to the Fastify API. The API verifies each signature and stores each event once.
+The API hands the work to the worker, which runs the agent logic: it calls the Salla API, sends WhatsApp messages and sends audio to Groq.
+PostgreSQL is the single store of record for tokens, events, conversations and handoff requests.
+The dashboard reads its data through GET /app-api/v1/dashboard.
+Tech stack
+Layer	Technology
+API	Node.js, Fastify
+Worker	Node.js, a separate process from the API
+Database	PostgreSQL (Railway)
+Dashboard	Next.js (React), built with v0, static export served by Fastify
+Messaging	Meta WhatsApp Cloud API
+Voice transcription	Groq
+Hosting	Railway (API, worker, database, dashboard), Vercel (landing page)
+Tests	Vitest. [CONFIRM] current test count and setup.
+
+[CONFIRM] Whether a language model generates the reply text, and which provider. If one does, list it here and in the privacy document.
+
+Repository layout
+
+[CONFIRM] Replace this section with the real tree. Known parts:
+
+Part	Repository / service name
+API	fareeq-m1 (Railway service, Nixpacks builder)
+Worker	fareeq-worker (Railway service)
+Database migrations	001 to 003 run as of 10 December 2026. [CONFIRM] any later migrations.
+Dashboard	Next.js export in the Fastify public folder
+Landing page	Separate Vercel project
+text
+[CONFIRM: paste the output of `tree -L 2` here]
+Configuration and environment variables
+
+Secrets live in environment variables (Railway in production, a local .env file in development). They are never committed to the repository. Ship an .env.example with empty values.
+
+Variable	Purpose	Where set
+SALLA_CLIENT_ID	Salla app client id	Railway
+SALLA_CLIENT_SECRET	Salla app client secret	Railway
+SALLA_WEBHOOK_SECRET	Verifies the signature of Salla webhooks	Railway
+Database connection string	PostgreSQL access	Railway. [CONFIRM] variable name
+Meta / WhatsApp access token, phone number id, app secret, webhook verify token	WhatsApp Cloud API and Meta webhook checks	Railway. [CONFIRM] variable names
+Groq API key	Voice transcription	Railway. [CONFIRM] variable name
+Token encryption key	Encrypts stored credentials	[CONFIRM] whether used and its name
+
+Never paste real values into this file, into chat or into screenshots.
+
+Running locally
+
+[CONFIRM] the commands below against package.json. Do not publish this section until they are checked.
+
+bash
+# 1. Install dependencies
 npm install
-cp .env.example .env             # then fill .env yourself — never paste secrets in chat
-docker compose up -d db          # local Postgres on port 5432
-```
 
-Put this line in `.env` for the local database (local-only password from docker-compose.yml):
+# 2. Create your local environment file (never commit it)
+cp .env.example .env
+# fill in the values
 
-```
-DATABASE_URL=postgres://fareeq:fareeq_local_only@localhost:5432/fareeq
-```
+# 3. Start PostgreSQL and run migrations
+# [CONFIRM: exact command]
 
-Generate the two encryption keys and paste them into `.env`:
+# 4. Start the API and the worker (two processes)
+# [CONFIRM: exact commands]
 
-```bash
-node -e "console.log('FIELD_ENCRYPTION_KEY=' + require('crypto').randomBytes(32).toString('base64'))"
-node -e "console.log('PHONE_HASH_KEY=' + require('crypto').randomBytes(32).toString('base64'))"
-```
+# 5. Run the tests
+npm test
 
-Create the tables:
+Webhooks need a public URL. For local work, use a tunnel (for example cloudflared) and set that URL in both the Salla Partner Portal and the Meta app. Quick tunnels change their URL on every restart, so update both places each time.
 
-```bash
-npm run migrate
-```
+Deployment
+Railway: the API (fareeq-m1) and the worker (fareeq-worker) run as separate services, plus Railway PostgreSQL. The builder is Nixpacks. The dashboard is served from the API's public folder.
+Vercel: hosts the landing page only.
+After a deploy: check that both services are running, that the migrations have run, and that the Salla and Meta webhooks still verify.
+Hosting region: [CONFIRM] decision pending (PDPL implications).
+Salla integration
 
-## 3. Run the tests
+App: Fareeq AI (فريق AI), Communication App (Public App), Easy Mode OAuth.
 
-```bash
-npm test                                   # unit + flow tests (no network, no database needed)
-docker compose up -d db_test               # optional: Postgres for integration tests on port 5433
-TEST_DATABASE_URL=postgres://fareeq:fareeq_local_only@localhost:5433/fareeq_test npm test
-npm run typecheck
-```
+Install and token flow
 
-Expected: **7 test files, 44 tests passed** with `TEST_DATABASE_URL` set (40 without it; the Postgres file is skipped).
+A merchant installs the app.
+Salla sends the app.store.authorize webhook to the API. There is no /callback.
+The API verifies the signature with SALLA_WEBHOOK_SECRET and saves the store id and tokens in PostgreSQL.
+The worker uses the saved token for later Salla API calls.
 
-## 4. Start the app and the tunnel
+Configured in the Salla Partner Portal: scopes, webhooks with signature verification, trusted IPs and pricing plans. [CONFIRM] exact scopes and subscribed events, and copy them here from the Portal screen.
 
-Three terminals:
+Rollback app: the older General App with Custom Mode OAuth (/callback) is kept as a backup. It uses a different token path, so do not mix the two apps in configuration or logs. [CONFIRM] token expiry on the rollback app before relying on it.
 
-```bash
-npm run dev:api        # terminal 1 — webhooks on http://localhost:3000
-npm run dev:worker     # terminal 2 — the COD agent
-cloudflared tunnel --url http://localhost:3000   # terminal 3 — prints https://<random>.trycloudflare.com
-```
+Demo store: use the Salla demo store for all testing. Cash on delivery must be enabled on the store's shipping carrier, or checkout fails.
 
-Check: `curl http://localhost:3000/health` → `{"ok":true}`
+Meta WhatsApp integration
+A new Meta app exists, the WhatsApp Business Account is subscribed, and webhooks are working with signature verification.
+Sandbox mode: outbound messages can only reach verified test numbers. No real customer has been messaged.
+Production requires Meta Business Verification. No date is promised, because timing depends on Meta's review.
+Meta temporary access tokens expire after about 24 hours. Check the token before any demo or test.
+[CONFIRM] WhatsApp message template approval status before production.
+Data flows
+COD confirmation
+A customer places a cash-on-delivery order in the Salla store.
+Salla sends the order webhook. The API verifies the signature, stores the event once and answers quickly.
+The worker loads the order and the store token, and checks that the payment method is cash on delivery.
+The worker sends the customer a WhatsApp message with Confirm and Cancel buttons.
+The customer's tap returns as a signed Meta webhook.
+The worker adds a tag to the Salla order that records the answer, and saves the outcome in PostgreSQL.
+Voice AI
+The customer sends a WhatsApp voice note.
+Meta sends the webhook. The API verifies and stores it.
+The worker retrieves the audio and sends it to Groq for transcription.
+The worker prepares a reply in the customer's language (Arabic or English) and sends it through the Meta Cloud API.
+The transcript and the reply are saved. [CONFIRM] whether the audio file itself is kept.
+Human handoff
+The customer's message, or the transcript of a voice note, reaches the worker.
+The AI detects that the customer needs a person.
+The worker saves a handoff request in PostgreSQL.
+[CONFIRM] where staff view these requests and whether the customer is notified.
 
-## 5. Connect Salla (demo store only)
+Full diagrams are in the Technical Architecture & End-to-End Data Flow document.
 
-In the Salla Partner Portal → your app:
+Security and privacy
+Salla webhook signatures are verified with SALLA_WEBHOOK_SECRET. Meta webhook signatures are verified too. Events that fail verification are rejected.
+Trusted IPs are configured in the Salla Partner Portal.
+Secrets are kept in environment variables, not in source code.
+Each incoming event is stored once, so retried webhooks are not processed twice.
+Fareeq AI does not cancel orders on its own. Customer answers are written back as tags.
+[CONFIRM] encryption of tokens and customer fields at rest, and database access controls.
+Data processed: store tokens, order data, customer phone numbers, WhatsApp messages, voice notes and handoff requests.
+Third-party services: Salla, Meta WhatsApp Cloud API, Groq, Railway, Vercel (landing page only).
+Retention periods, hosting region and deletion on uninstall: [TO BE CONFIRMED BY RNDTEK LEGAL]. See the Privacy & Data Handling Document.
 
-1. **Scopes:** include **Orders: read & write** (`orders.read_write`) — needed to tag/update orders. (VERIFY in portal.)
-2. **Webhooks / store events:** URL = `https://<tunnel>/webhooks/salla`, security strategy **Signature**, and copy the webhook secret into `SALLA_WEBHOOK_SECRET`.
-3. Subscribe to: `order.created` (plus app events `app.store.authorize`, `app.uninstalled` are sent by Salla to the same URL — VERIFY).
-4. Put the demo store's merchant id in `DEMO_STORE_ID`. Restart the API and worker after editing `.env`.
-5. **Install the app on the demo store** (Easy Mode). The `app.store.authorize` webhook delivers the tokens; the worker stores them encrypted.
-6. In the demo store, make sure **Cash on delivery** is enabled as a payment method (VERIFY where in demo store settings).
+No security or compliance certification is claimed.
 
-## 6. Connect WhatsApp (Meta TEST number only)
+Known limitations
+Limitation	Detail	Resolution
+Meta Sandbox	WhatsApp messages reach verified test numbers only.	Complete Meta Business Verification and move to production.
+Dashboard live data	Approvals and Staff Call List show 0 although the database holds the data. The page is not yet fetching live data from GET /app-api/v1/dashboard. The backend saves data correctly (verified by logs and database queries).	Fix the frontend fetch.
 
-In the Meta developer dashboard → your app → WhatsApp → API Setup:
+Likely causes of the dashboard issue (to check, not yet confirmed):
 
-1. Copy the **Phone number ID** → `WA_PHONE_NUMBER_ID`; create a token → `WA_ACCESS_TOKEN`
-   (the temporary token expires after about 24 hours — VERIFY; use a system-user token later).
-2. Add your own phone as a **test recipient** (Meta only lets the test number message verified numbers),
-   and put the same number in `WA_TEST_RECIPIENT_ALLOWLIST` (digits, e.g. `9665XXXXXXXX`).
-3. App settings → copy **App secret** → `META_APP_SECRET`.
-4. WhatsApp → Configuration → Webhook: callback `https://<tunnel>/webhooks/meta`, verify token = your own random
-   string also set in `META_WEBHOOK_VERIFY_TOKEN`. Subscribe to the **messages** field.
-5. Choose how the first message is sent:
-   - **Quick demo (no template):** leave `WA_COD_TEMPLATE_NAME` empty. Send "hi" from your phone to the test
-     number first — this opens the 24-hour window that interactive buttons need.
-   - **Like production:** create a utility template `cod_confirm` (Arabic) with body variables `{{1}}` order ref and
-     `{{2}}` total, and two quick-reply buttons (Confirm / Cancel). After Meta approves it, set `WA_COD_TEMPLATE_NAME=cod_confirm`.
+The API address is fixed at build time in the static export, and the value was missing or wrong when the export was built.
+/app-api/* is registered after the static file handler, so the API path returns the dashboard page instead of JSON.
+The endpoint returns 401, 403 or 404, and the page falls back to 0.
+The JSON field names do not match what the page expects.
+CORS, only if the page and the API are on different origins.
+Troubleshooting
+Symptom	Check
+Store token not saved after install	Check the Railway logs for the app.store.authorize webhook. Confirm the signature secret and the store id handling. Uninstall and reinstall.
+Checkout fails on the demo store	Cash on delivery and shipping rates must be set on the carrier.
+No WhatsApp message arrives	Check the logs for a send error. Confirm the number is on the Meta test list and the Meta token has not expired.
+Webhooks stopped working after a restart	If using a tunnel, the URL changed. Update it in both Salla and Meta.
+Salla API calls start failing for a store	The stored token may be invalid or expired. Reinstall on the demo store to issue a new one.
+Dashboard shows 0	Known issue. See Known limitations.
+Documentation index
+Document	Purpose
+Fareeq AI: One-Pager Product Overview	Executive summary for leadership and Salla
+Technical Architecture & End-to-End Data Flow	Components, diagrams and the four main flows
+Privacy & Data Handling Document	Data accessed, sub-processors, storage, retention, deletion (for Salla review)
+Live Demo Script & Checklist	Demo steps and speaking points
+Team and contact
+Role	Person
+Salla side, core platform, CEO updates	Awais
+Meta / WhatsApp, QA	Ekremah
+Documentation and review	Maria, Sameen
+Decisions, company accounts	CEO (Sir Ali)
 
-## 7. Run the M1 demo
+Support: support@rndtek.co.uk
 
-1. Place a COD order on the **demo store** with your allow-listed phone as the customer mobile.
-2. Within seconds your phone gets the WhatsApp message with **تأكيد الطلب / إلغاء الطلب**.
-3. Tap **تأكيد الطلب** → you get "تم تأكيد طلبك" and the order shows the tag **COD-confirmed** in the demo store.
-4. Optional: set `COD_CONFIRMED_STATUS_SLUG` (e.g. a status slug from your demo store) to also move the status.
-5. Record real payload **field names** (no values) for the VERIFY log:
-
-```bash
-npm run verify:fields
-```
-
-Paste the output into `VERIFY_LOG.md` and update the status of each item.
-
-### What to screenshot for the CEO
-
-1. Demo store checkout with **Cash on delivery** selected.
-2. Terminal 1/2 logs: "salla webhook accepted" → "cod confirmation sent" (field names only, no personal data).
-3. Phone: the WhatsApp message with the two buttons.
-4. Phone: the confirmation reply after tapping.
-5. Demo store order page showing the **COD-confirmed** tag (and status, if configured).
-6. `npm test` output: all tests passing.
-
-## 8. Project layout
-
-```
-src/
-  api.ts / worker.ts        two processes (webhooks in, agent jobs out)
-  app.ts                    builds Fastify app and services
-  config.ts                 env checks + safety rules
-  logger.ts                 pino; fieldNames() = names only
-  security/signatures.ts    Salla + Meta HMAC on raw body
-  salla/                    payload reader, token manager (single-use refresh in a lock), API client
-  whatsapp/client.ts        Cloud API client with allowlist guard, button parsing
-  cod/                      state machine + COD agent service
-  webhooks/routes.ts        verify → save once → queue → 200
-  queue/queue.ts            pg-boss (real) / inline (tests)
-  db/                       Postgres repo, memory repo (tests), migrations runner
-  tools/fieldReport.ts      prints field NAMES of real payloads for VERIFY_LOG.md
-migrations/001_init.sql
-test/                       Vitest unit, flow (e2e with fakes) and Postgres integration tests
-VERIFY_LOG.md               every assumption we still need to confirm, with status
-```
-
-## 9. Not in M1 (coming next)
-
-- M2: approval queue, reminder after 6 h, "unconfirmed" staff call list, custom sub-status.
-- M3: merchant Embedded Page (Salla token introspection).
-- M4: PDPL deletion jobs, AI free-text replies (Claude Haiku), monitoring.
+Version 0.1, 18 December 2026. Maintained by RNDTEK.
