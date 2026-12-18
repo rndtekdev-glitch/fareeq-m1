@@ -1,4 +1,5 @@
 import path from 'node:path';
+import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { appApiRoutes } from './api/app-api.js';
@@ -83,10 +84,11 @@ export function buildServices(
 
 /**
  * Builds and configures the Fastify HTTP server, registering routes in strict precedence:
- * 1. Health probe (`/health`)
- * 2. Webhook ingestion (`/webhook/*` and `/webhooks/*`) with raw-body parsing
- * 3. Merchant dashboard REST API (`/app-api/v1/*`)
- * 4. Static embedded UI assets (`public/`) with index.html fallback
+ * 1. CORS
+ * 2. Health probe (`/health`)
+ * 3. Webhook ingestion (`/webhook/*` and `/webhooks/*`) with raw-body parsing
+ * 4. Merchant dashboard REST API (`/app-api/v1/*`)
+ * 5. Static embedded UI assets (`public/`) with index.html fallback
  */
 export async function buildApp(
   cfg: Config,
@@ -98,6 +100,14 @@ export async function buildApp(
   const app = Fastify({ logger: false, bodyLimit: 1024 * 1024 });
 
   try {
+    // CORS must be registered before routes so preflight OPTIONS and dashboard fetches work
+    await app.register(cors, {
+      origin: true,
+      credentials: true,
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
+    });
+
     app.get('/health', async (): Promise<{ ok: boolean }> => ({ ok: true }));
 
     // Register webhooks first so raw-buffer JSON parsing stays scoped and static routes never shadow GET /webhook/meta.
@@ -127,7 +137,7 @@ export async function buildApp(
     await app.register(fastifyStatic, {
       root: path.join(process.cwd(), 'public'),
       prefix: '/',
-      index: ['index.html'], 
+      index: ['index.html'],
     });
 
     return app;
