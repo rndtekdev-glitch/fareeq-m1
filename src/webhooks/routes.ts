@@ -51,14 +51,6 @@ function extractMetaMessageIds(body: unknown): string[] {
   return messageIds;
 }
 
-/**
- * Registers Salla and Meta webhook endpoints using raw-byte signature verification,
- * encrypted event persistence, and asynchronous job enqueueing.
- * Mounts both canonical singular (`/webhook/*`) and legacy plural (`/webhooks/*`) paths.
- *
- * @param app - Scoped Fastify instance.
- * @param d - Webhook secrets, repository, crypto, queue, and logger dependencies.
- */
 export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promise<void> {
   // Keep body as raw bytes so HMAC signatures are verified against exact wire bytes.
   app.addContentTypeParser(
@@ -160,14 +152,21 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
     reply: FastifyReply,
   ): Promise<FastifyReply> => {
     const raw = req.body;
-    // NAYA LOG: Yeh prove karega ke Meta ki request API tak pohanchi hai
-    d.log.info('Incoming Meta Webhook Request received'); 
+    d.log.info('Incoming Meta Webhook Request received');
 
     if (
       !Buffer.isBuffer(raw) ||
       !verifyMetaSignature(raw, readHeader(req.headers['x-hub-signature-256']), d.metaAppSecret)
     ) {
-      d.log.warn({ route: 'meta' }, 'rejected: bad signature');
+      d.log.warn(
+        {
+          route: 'meta',
+          isBuffer: Buffer.isBuffer(raw),
+          hasSignature: Boolean(req.headers['x-hub-signature-256']),
+          secretLength: d.metaAppSecret?.length ?? 0,
+        },
+        'rejected: bad signature'
+      );
       return reply.code(401).send();
     }
 
@@ -178,7 +177,6 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
       return reply.code(400).send();
     }
 
-    // Deduplicate per inbound message ID to guard against Meta webhook retries.
     const messageIds = extractMetaMessageIds(body);
     if (messageIds.length === 0) {
       d.log.info('Meta Webhook: No message IDs found (status update or empty)');
@@ -202,11 +200,7 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
         );
         await d.queue.send('meta.event', { eventId: id });
       } else {
-        // NAYA LOG: Yeh batayega ke event duplicate tha
-        d.log.info(
-          { key },
-          'Duplicate Meta webhook event ignored (already processed)',
-        );
+        d.log.info({ key }, 'Duplicate Meta webhook event ignored (already processed)');
       }
       return reply.code(200).send();
     } catch (err: unknown) {
