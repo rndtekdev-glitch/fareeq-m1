@@ -1,57 +1,64 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
-function safeEqualHex(expectedHex: string, receivedHex: string): boolean {
-  const expected = Buffer.from(expectedHex, 'hex');
-  const received = Buffer.from(receivedHex.trim().toLowerCase(), 'hex');
-  if (expected.length === 0 || expected.length !== received.length) {
-    return false;
-  }
-  return timingSafeEqual(expected, received);
-}
-
 /**
- * Verifies a Salla webhook HMAC-SHA256 signature (`X-Salla-Signature`) against the
- * exact raw request bytes before JSON parsing.
- *
- * @param raw - Raw request body buffer.
- * @param signature - Hex-encoded `X-Salla-Signature` header value.
- * @param secret - Store/app webhook secret configured in Salla.
- * @param strategy - Optional `X-Salla-Security-Strategy` header (must be `'Signature'` if present).
- * @returns `true` if the signature is valid and matches in constant time.
- */
-export function verifySallaSignature(
-  raw: Buffer,
-  signature: string | undefined,
-  secret: string,
-  strategy?: string,
-): boolean {
-  if (!signature) {
-    return false;
-  }
-  if (strategy && strategy.toLowerCase() !== 'signature') {
-    return false;
-  }
-  const expected = createHmac('sha256', secret).update(raw).digest('hex');
-  return safeEqualHex(expected, signature);
-}
-
-/**
- * Verifies a Meta WhatsApp webhook HMAC-SHA256 signature (`X-Hub-Signature-256`)
- * formatted as `sha256=<hex>` against the exact raw request bytes.
- *
- * @param raw - Raw request body buffer.
- * @param header - `X-Hub-Signature-256` header value.
- * @param appSecret - Meta App Secret.
- * @returns `true` if the header prefix and constant-time HMAC comparison succeed.
+ * Verifies Meta (WhatsApp) webhook signature.
+ * Meta sends header: X-Hub-Signature-256: sha256=<hex>
+ * Computed on exact raw request body bytes using META_APP_SECRET.
  */
 export function verifyMetaSignature(
-  raw: Buffer,
-  header: string | undefined,
+  rawBody: Buffer,
+  signatureHeader: string | undefined,
   appSecret: string,
 ): boolean {
-  if (!header || !header.startsWith('sha256=')) {
-    return false;
+  if (!rawBody || rawBody.length === 0) return false;
+  if (!signatureHeader || !appSecret) return false;
+
+  const trimmedSig = signatureHeader.trim();
+  const expected =
+    'sha256=' +
+    createHmac('sha256', appSecret).update(rawBody).digest('hex');
+
+  const sigBuf = Buffer.from(trimmedSig, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+
+  if (sigBuf.length !== expBuf.length) return false;
+  return timingSafeEqual(sigBuf, expBuf);
+}
+
+/**
+ * Verifies Salla webhook signature.
+ * Salla sends: X-Salla-Signature and X-Salla-Security-Strategy
+ */
+export function verifySallaSignature(
+  rawBody: Buffer,
+  signatureHeader: string | undefined,
+  webhookSecret: string,
+  strategyHeader?: string,
+): boolean {
+  if (!rawBody || rawBody.length === 0) return false;
+  if (!signatureHeader || !webhookSecret) return false;
+
+  const trimmedSig = signatureHeader.trim();
+  const strategy = (strategyHeader ?? 'signature').trim().toLowerCase();
+
+  // Salla supports different security strategies; HMAC-SHA256 hex is standard
+  if (strategy === 'signature' || strategy === 'hmac' || strategy === 'secret') {
+    const expectedHex = createHmac('sha256', webhookSecret)
+      .update(rawBody)
+      .digest('hex');
+
+    const sigBuf = Buffer.from(trimmedSig, 'utf8');
+    const expBuf = Buffer.from(expectedHex, 'utf8');
+
+    if (sigBuf.length === expBuf.length && timingSafeEqual(sigBuf, expBuf)) {
+      return true;
+    }
+
+    // Fallback: sha256= prefix comparison
+    const expectedPrefixed = `sha256=${expectedHex}`;
+    const expPrefBuf = Buffer.from(expectedPrefixed, 'utf8');
+    return sigBuf.length === expPrefBuf.length && timingSafeEqual(sigBuf, expPrefBuf);
   }
-  const expected = createHmac('sha256', appSecret).update(raw).digest('hex');
-  return safeEqualHex(expected, header.slice('sha256='.length));
+
+  return false;
 }
