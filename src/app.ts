@@ -26,10 +26,6 @@ export interface AppServices {
   handler: JobHandler;
 }
 
-/**
- * Instantiates the shared encryption, OAuth token, API client, COD workflow,
- * and worker job-handler services used by the worker process and test suites.
- */
 export function buildServices(
   cfg: Config,
   repo: Repo,
@@ -83,12 +79,9 @@ export function buildServices(
 }
 
 /**
- * Builds and configures the Fastify HTTP server, registering routes in strict precedence:
- * 1. CORS
- * 2. Health probe (`/health`)
- * 3. Webhook ingestion (`/webhook/*` and `/webhooks/*`) with raw-body parsing
- * 4. Merchant dashboard REST API (`/app-api/v1/*`)
- * 5. Static embedded UI assets (`public/`) with index.html fallback
+ * Builds and configures the Fastify HTTP server.
+ * `rawBody: true` enables `request.rawBody` (Buffer) natively in Fastify v5
+ * so Meta webhook signatures (X-Hub-Signature-256) can be verified on exact bytes.
  */
 export async function buildApp(
   cfg: Config,
@@ -97,10 +90,13 @@ export async function buildApp(
   log: Logger,
   crypto: FieldCrypto,
 ): Promise<FastifyInstance> {
-  const app = Fastify({ logger: false, bodyLimit: 1024 * 1024 });
+  const app = Fastify({
+    logger: false,
+    bodyLimit: 1024 * 1024,
+    rawBody: true, // <-- Native raw buffer capture for HMAC signature verification
+  });
 
   try {
-    // CORS must be registered before routes so preflight OPTIONS and dashboard fetches work
     await app.register(cors, {
       origin: true,
       credentials: true,
@@ -110,7 +106,7 @@ export async function buildApp(
 
     app.get('/health', async (): Promise<{ ok: boolean }> => ({ ok: true }));
 
-    // Register webhooks first so raw-buffer JSON parsing stays scoped and static routes never shadow GET /webhook/meta.
+    // Webhooks registered first (rawBody is automatically available on request.rawBody)
     await app.register(async (scope): Promise<void> => {
       await webhookRoutes(scope, {
         repo,
@@ -124,7 +120,7 @@ export async function buildApp(
       });
     });
 
-    // Register App API routes
+    // App API routes
     await app.register(
       async (scope): Promise<void> => {
         await appApiRoutes(scope, repo, log);
@@ -132,8 +128,7 @@ export async function buildApp(
       { prefix: '/app-api/v1' },
     );
 
-    // Register static Merchant UI assets last.
-    // Added 'index' to ensure root '/' serves index.html
+    // Static Merchant UI assets
     await app.register(fastifyStatic, {
       root: path.join(process.cwd(), 'public'),
       prefix: '/',
