@@ -1,10 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
-/**
- * Verifies Meta (WhatsApp) webhook signature.
- * Meta sends header: X-Hub-Signature-256: sha256=<hex>
- * Computed on exact raw request body bytes using META_APP_SECRET.
- */
 export function verifyMetaSignature(
   rawBody: Buffer,
   signatureHeader: string | undefined,
@@ -13,22 +8,21 @@ export function verifyMetaSignature(
   if (!rawBody || rawBody.length === 0) return false;
   if (!signatureHeader || !appSecret) return false;
 
-  const trimmedSig = signatureHeader.trim();
-  const expected =
-    'sha256=' +
-    createHmac('sha256', appSecret).update(rawBody).digest('hex');
+  const sig = signatureHeader.trim();
 
-  const sigBuf = Buffer.from(trimmedSig, 'utf8');
-  const expBuf = Buffer.from(expected, 'utf8');
+  // Meta sends: sha256=<hex>
+  if (!sig.startsWith('sha256=')) return false;
 
-  if (sigBuf.length !== expBuf.length) return false;
-  return timingSafeEqual(sigBuf, expBuf);
+  const receivedHex = sig.slice('sha256='.length);
+  const expectedHex = createHmac('sha256', appSecret).update(rawBody).digest('hex');
+
+  const a = Buffer.from(receivedHex, 'utf8');
+  const b = Buffer.from(expectedHex, 'utf8');
+
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 
-/**
- * Verifies Salla webhook signature.
- * Salla sends: X-Salla-Signature and X-Salla-Security-Strategy
- */
 export function verifySallaSignature(
   rawBody: Buffer,
   signatureHeader: string | undefined,
@@ -38,26 +32,16 @@ export function verifySallaSignature(
   if (!rawBody || rawBody.length === 0) return false;
   if (!signatureHeader || !webhookSecret) return false;
 
-  const trimmedSig = signatureHeader.trim();
+  const sig = signatureHeader.trim();
   const strategy = (strategyHeader ?? 'signature').trim().toLowerCase();
 
-  // Salla supports different security strategies; HMAC-SHA256 hex is standard
   if (strategy === 'signature' || strategy === 'hmac' || strategy === 'secret') {
-    const expectedHex = createHmac('sha256', webhookSecret)
-      .update(rawBody)
-      .digest('hex');
+    const expectedHex = createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
 
-    const sigBuf = Buffer.from(trimmedSig, 'utf8');
-    const expBuf = Buffer.from(expectedHex, 'utf8');
+    const a = Buffer.from(sig.replace(/^sha256=/i, ''), 'utf8');
+    const b = Buffer.from(expectedHex, 'utf8');
 
-    if (sigBuf.length === expBuf.length && timingSafeEqual(sigBuf, expBuf)) {
-      return true;
-    }
-
-    // Fallback: sha256= prefix comparison
-    const expectedPrefixed = `sha256=${expectedHex}`;
-    const expPrefBuf = Buffer.from(expectedPrefixed, 'utf8');
-    return sigBuf.length === expPrefBuf.length && timingSafeEqual(sigBuf, expPrefBuf);
+    return a.length === b.length && timingSafeEqual(a, b);
   }
 
   return false;
