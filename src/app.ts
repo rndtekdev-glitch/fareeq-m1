@@ -93,7 +93,6 @@ export async function buildApp(
   const app = Fastify({
     logger: false,
     bodyLimit: 1024 * 1024,
-    rawBody: true, // <-- Native raw buffer capture for HMAC signature verification
   });
 
   try {
