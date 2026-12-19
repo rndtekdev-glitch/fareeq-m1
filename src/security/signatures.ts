@@ -1,48 +1,34 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
+function safeEqualHex(expectedHex: string, receivedHex: string): boolean {
+  if (!/^[0-9a-fA-F]{64}$/.test(receivedHex)) return false;
+  const a = Buffer.from(expectedHex, 'hex');
+  const b = Buffer.from(receivedHex, 'hex');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 export function verifyMetaSignature(
   rawBody: Buffer,
-  signatureHeader: string | undefined,
+  signatureHeader: string | string[] | undefined,
   appSecret: string,
 ): boolean {
-  if (!rawBody || rawBody.length === 0) return false;
-  if (!signatureHeader || !appSecret) return false;
-
-  const sig = signatureHeader.trim();
-
-  // Meta sends: sha256=<hex>
-  if (!sig.startsWith('sha256=')) return false;
-
-  const receivedHex = sig.slice('sha256='.length);
-  const expectedHex = createHmac('sha256', appSecret).update(rawBody).digest('hex');
-
-  const a = Buffer.from(receivedHex, 'utf8');
-  const b = Buffer.from(expectedHex, 'utf8');
-
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
+  if (!Buffer.isBuffer(rawBody) || !appSecret) return false;
+  if (typeof signatureHeader !== 'string') return false;
+  const prefix = 'sha256=';
+  if (!signatureHeader.startsWith(prefix)) return false;
+  const expected = createHmac('sha256', appSecret.trim()).update(rawBody).digest('hex');
+  return safeEqualHex(expected, signatureHeader.slice(prefix.length).trim());
 }
 
 export function verifySallaSignature(
   rawBody: Buffer,
-  signatureHeader: string | undefined,
+  signatureHeader: string | string[] | undefined,
   webhookSecret: string,
-  strategyHeader?: string,
+  _strategyHeader?: string,
 ): boolean {
-  if (!rawBody || rawBody.length === 0) return false;
-  if (!signatureHeader || !webhookSecret) return false;
-
-  const sig = signatureHeader.trim();
-  const strategy = (strategyHeader ?? 'signature').trim().toLowerCase();
-
-  if (strategy === 'signature' || strategy === 'hmac' || strategy === 'secret') {
-    const expectedHex = createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
-
-    const a = Buffer.from(sig.replace(/^sha256=/i, ''), 'utf8');
-    const b = Buffer.from(expectedHex, 'utf8');
-
-    return a.length === b.length && timingSafeEqual(a, b);
-  }
-
-  return false;
+  if (!Buffer.isBuffer(rawBody) || !webhookSecret) return false;
+  if (typeof signatureHeader !== 'string') return false;
+  const received = signatureHeader.replace(/^sha256=/i, '').trim();
+  const expected = createHmac('sha256', webhookSecret.trim()).update(rawBody).digest('hex');
+  return safeEqualHex(expected, received);
 }
