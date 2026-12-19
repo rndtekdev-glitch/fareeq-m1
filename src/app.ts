@@ -78,11 +78,6 @@ export function buildServices(
   return { crypto, tokens, salla, wa, cod, handler };
 }
 
-/**
- * Builds and configures the Fastify HTTP server.
- * `rawBody: true` enables `request.rawBody` (Buffer) natively in Fastify v5
- * so Meta webhook signatures (X-Hub-Signature-256) can be verified on exact bytes.
- */
 export async function buildApp(
   cfg: Config,
   repo: Repo,
@@ -105,7 +100,6 @@ export async function buildApp(
 
     app.get('/health', async (): Promise<{ ok: boolean }> => ({ ok: true }));
 
-    // Webhooks registered first (rawBody is automatically available on request.rawBody)
     await app.register(async (scope): Promise<void> => {
       await webhookRoutes(scope, {
         repo,
