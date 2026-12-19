@@ -119,20 +119,27 @@ Running locally
 [CONFIRM] the commands below against package.json. Do not publish this section until they are checked.
 
 bash
+
 # 1. Install dependencies
+
 npm install
 
 # 2. Create your local environment file (never commit it)
+
 cp .env.example .env
+
 # fill in the values
 
 # 3. Start PostgreSQL and run migrations
+
 # [CONFIRM: exact command]
 
 # 4. Start the API and the worker (two processes)
+
 # [CONFIRM: exact commands]
 
 # 5. Run the tests
+
 npm test
 
 Webhooks need a public URL. For local work, use a tunnel (for example cloudflared) and set that URL in both the Salla Partner Portal and the Meta app. Quick tunnels change their URL on every restart, so update both places each time.
@@ -233,7 +240,8 @@ Meta / WhatsApp, QA	Ekremah
 Documentation and review	Maria, Sameen
 Decisions, company accounts	CEO (Sir Ali)
 
-##  Webhook railway
+## Webhook railway
+
 https://fareeq-m1-production-0b086471.up.railway.app/webhook/salla
 
 Support: support@rndtek.co.uk
