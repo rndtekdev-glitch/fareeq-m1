@@ -1,0 +1,26 @@
+item,section,title,status,evidence,notes
+1,a,Bring in agents-fix without the key file,done,git log shows no key file on build/v1,Leaked key must still be revoked by Awais
+2,a,Refuse non-Signature Salla strategies,done,test/signatures.test.ts,
+3,a,CI and npm start,partial,All CI commands pass locally,CI itself has not run; branch is not pushed
+4,a,Missing docs,done,Build guide followed on a clean clone,
+5,b,Real dashboard login,todo,,Read the exact Salla token format first
+6,b,Never lose a webhook,done,test/reliability.test.ts; test/db.test.ts,
+7,b,Never lose a COD message or tag,done,test/reliability.test.ts,Rare double send is still possible
+8,b,Fix approvals,done,test/db.test.ts,Older rows still hold plain text
+9,b,Remove fake data; merchant id in logs,done,test/reliability.test.ts,
+10,c,COD reminder and timeout,todo,,Fills the staff call list
+11,c,Live dashboard with buttons,todo,,Needs the Next.js source
+12,c,"Connect policy engine, kill switch, limits, audit",todo,,
+13,c,Run approved actions once,todo,,
+14,c,Live run on the demo store,todo,,Needs a fresh Meta token and test phones
+15,d,Claude API for intent and replies,todo,,Needs a Claude API key
+16,d,R6 merchant voice with real data,todo,,
+17,d,R2 cart recovery,todo,,
+18,d,R4 simple revenue,todo,,
+19,d,Mark v2 items in the dashboard,partial,docs/14-roadmap-and-status.md,Roadmap done; dashboard not changed
+20,e,Data deletion,todo,,Needs time limits from Legal
+21,e,Scheduled token refresh,todo,,
+22,e,Many stores,todo,,
+23,e,Replace local voice library,todo,,
+24,e,"Production mode, alerts, backups",todo,,Needs CEO approval
+25,e,Meta Business Verification,external,,Awais to start

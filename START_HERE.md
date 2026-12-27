@@ -1,0 +1,37 @@
+# Start here
+
+Fareeq AI is a WhatsApp helper app for Salla stores. It confirms cash-on-delivery (COD) orders,
+sends thank-you messages, and passes customers to store staff.
+
+## Read in this order
+
+1. [progress/tracker.csv](progress/tracker.csv): what is done and what is next.
+2. [PLAN.md](PLAN.md): the approved plan. Item numbers are used everywhere.
+3. [docs/14-roadmap-and-status.md](docs/14-roadmap-and-status.md): each agent, and what is v2.
+4. [docs/10-build-guide.md](docs/10-build-guide.md): run it on your laptop.
+5. [MANUAL.md](MANUAL.md): Salla, Meta and Railway setup.
+6. [STATUS_REPORT.md](STATUS_REPORT.md): the audit of 2026-12-28, before the fixes.
+7. [VERIFY_LOG.md](VERIFY_LOG.md): Salla and Meta facts we still need to confirm.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `src/api.ts`, `src/worker.ts` | The two processes |
+| `src/webhooks/` | Receives Salla and Meta webhooks, checks signatures |
+| `src/jobs/handler.ts` | Decides what each event does |
+| `src/cod/` | COD flow (fixed code, no AI) |
+| `src/core/`, `src/agent-tools/` | Policy engine and tools. **Not connected yet** (item 12) |
+| `src/ui/`, `public/` | Handoff inbox and the built dashboard |
+| `migrations/` | Database changes, applied in order |
+
+## Rules
+
+- Never commit `.env`, keys or tokens.
+- Money, cancellations and bulk messages always need approval.
+- "Done" means a test or a live run was seen to pass.
+- After each piece of work, update the tracker and [CHANGELOG.md](CHANGELOG.md).
+
+## Warning
+
+The dashboard API has **no real login yet** (item 5). Do not put real customer data behind a public URL.

@@ -97,7 +97,7 @@ Repository layout
 Part	Repository / service name
 API	fareeq-m1 (Railway service, Nixpacks builder)
 Worker	fareeq-worker (Railway service)
-Database migrations	001 to 003 run as of 10 December 2026. [CONFIRM] any later migrations.
+Database migrations	001 to 007 in the repo. Live database had 001 to 003 on 10 December 2026. [CONFIRM] before deploying.
 Dashboard	Next.js export in the Fastify public folder
 Landing page	Separate Vercel project
 text
@@ -197,7 +197,7 @@ No security or compliance certification is claimed.
 Known limitations
 Limitation	Detail	Resolution
 Meta Sandbox	WhatsApp messages reach verified test numbers only.	Complete Meta Business Verification and move to production.
-Dashboard live data	Approvals and Staff Call List show 0 although the database holds the data. The page is not yet fetching live data from GET /app-api/v1/dashboard. The backend saves data correctly (verified by logs and database queries).	Fix the frontend fetch.
+Dashboard live data	Fixed on build/v1: the API looked up the wrong store id. Staff Call List stays empty until COD timeouts are built.	PLAN.md items 10 and 11.
 
 Likely causes of the dashboard issue (to check, not yet confirmed):
 
@@ -213,7 +213,7 @@ Checkout fails on the demo store	Cash on delivery and shipping rates must be set
 No WhatsApp message arrives	Check the logs for a send error. Confirm the number is on the Meta test list and the Meta token has not expired.
 Webhooks stopped working after a restart	If using a tunnel, the URL changed. Update it in both Salla and Meta.
 Salla API calls start failing for a store	The stored token may be invalid or expired. Reinstall on the demo store to issue a new one.
-Dashboard shows 0	Known issue. See Known limitations.
+Dashboard shows 0	Deploy a version that includes build/v1. See Known limitations.
 Documentation index
 Document	Purpose
 Fareeq AI: One-Pager Product Overview	Executive summary for leadership and Salla
