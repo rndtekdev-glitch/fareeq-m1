@@ -18,6 +18,10 @@ export type DecisionReason =
   | 'requires_approval_bulk'
   | 'above_risk_ceiling'
   | 'manifest_rule'
+  /** An approved request waited too long to be run. */
+  | 'too_late'
+  /** Staff approved it, and the other rules still allow it. */
+  | 'approved'
   | 'allowed';
 
 /** Result of evaluating the 13-step agent execution policy. */
@@ -56,8 +60,9 @@ export interface PolicyUsage extends UsageState {
 /**
  * `workflow`: a fixed step written in our code, such as the COD message.
  * `suggestion`: anything an AI or a third party proposes.
+ * `approved`: a suggestion that staff approved. Steps 1 to 7 are checked again.
  */
-export type ActionOrigin = 'workflow' | 'suggestion';
+export type ActionOrigin = 'workflow' | 'suggestion' | 'approved';
 
 const RISK_LEVELS: readonly RiskLevel[] = ['read', 'low', 'medium', 'high', 'critical'];
 
@@ -140,6 +145,8 @@ export function decide(
   if (usage.shopperOptedOut) {
     return { decision: 'refuse', reason: 'no_consent' };
   }
+
+  if (origin === 'approved') return { decision: 'run', reason: 'approved' };
 
   // 8. Tool is money-related, irreversible, or high/critical risk -> require merchant approval.
   // A message cannot be unsent, but our own fixed steps may send one.

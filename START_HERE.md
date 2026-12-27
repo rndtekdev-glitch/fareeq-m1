@@ -22,6 +22,7 @@ sends thank-you messages, and passes customers to store staff.
 | `src/jobs/handler.ts` | Decides what each event does |
 | `src/cod/` | COD flow (fixed code, no AI) |
 | `src/core/actions.ts` | The gate. Every WhatsApp message and Salla change must go through it |
+| `src/core/approvals.ts` | Runs approved actions, once |
 | `src/core/`, `src/agent-tools/` | Policy engine, limits and tools used by the gate |
 | `src/agents/manifests.ts` | What each agent may do, and its limits |
 | `public/` | The built dashboard. Its Next.js source is not in this repo |

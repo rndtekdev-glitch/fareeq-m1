@@ -24,6 +24,8 @@ export interface ActionContext {
   shopperHash?: string;
   /** Set when a signed-in person pressed the button, e.g. `salla:77`. */
   staff?: string;
+  /** Set when staff approved this action request. */
+  approvedRequestId?: string;
 }
 
 /** Statuses Fareeq must never set by itself. Also checked when the settings are loaded. */
@@ -129,6 +131,7 @@ export class AgentActions {
         tool: tool.name,
         target: ctx.target ?? null,
         shopperHash: ctx.shopperHash ?? null,
+        actionRequestId: ctx.approvedRequestId ?? null,
       },
       (state) => this.evaluate(ctx, tool, input, state),
     );
@@ -195,7 +198,7 @@ export class AgentActions {
       input,
       { isKilled: isKilled(state.killed).killed, status: state.storeStatus, grantedScopes: null },
       { runsLastHour: state.runsLastHour, messagesToShopper: state.messagesToShopper, shopperOptedOut: false },
-      'workflow',
+      ctx.approvedRequestId ? 'approved' : 'workflow',
     );
   }
 }

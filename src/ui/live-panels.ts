@@ -15,7 +15,9 @@ interface Approval {
 
 interface StaffCall {
   id: string;
-  source: 'cod_flow' | 'expired_approval';
+  source: 'cod_flow' | 'expired_approval' | 'failed_action';
+  state: string;
+  details: Approval['details'];
   order_id: string | null;
   title: string | null;
   name: string | null;
@@ -45,7 +47,7 @@ const COPY = {
     approvals: 'Approval Queue',
     approvalsHint: 'Actions waiting for your review.',
     calls: 'Staff Call List',
-    callsHint: 'Customers that need a call from your team.',
+    callsHint: 'Customers to call, and approved actions that need your check.',
     handoffs: 'Customer Conversations',
     handoffsHint: 'Customers who asked to speak with staff.',
     empty: 'Nothing waiting',
@@ -59,6 +61,8 @@ const COPY = {
     order: 'Order',
     notConfirmed: 'Cash on delivery, not confirmed',
     expired: 'Approval expired',
+    notDone: 'Approved, but Fareeq did not do it. Please do it yourself if it is still needed.',
+    unclear: 'Approved, but we are not sure it worked. Check first, so that it is not done twice.',
     noPhone: 'No phone number saved',
     confirmed: 'Confirmed',
     wantsCancel: 'Wants to cancel',
@@ -70,7 +74,7 @@ const COPY = {
     pressAgain: 'Press again to confirm',
     retry: 'Try again',
     loadFailed: 'Live data could not be loaded.',
-    approvedDone: 'Approved and saved. Fareeq cannot run approved actions yet, so please do it yourself in Salla.',
+    approvedDone: 'Approved. Fareeq is doing it now. If it does not work, it will appear in the staff call list.',
     rejectedDone: 'Rejected.',
     confirmedDone: 'Order marked as confirmed in Salla.',
     cancelDone: 'Order tagged in Salla. It is not cancelled: please cancel it in Salla yourself.',
@@ -81,7 +85,7 @@ const COPY = {
     approvals: 'قائمة الموافقات',
     approvalsHint: 'إجراءات بانتظار مراجعتك.',
     calls: 'قائمة اتصالات الفريق',
-    callsHint: 'عملاء يحتاجون إلى اتصال من فريقك.',
+    callsHint: 'عملاء يحتاجون إلى اتصال، وإجراءات معتمدة تحتاج إلى مراجعتك.',
     handoffs: 'محادثات العملاء',
     handoffsHint: 'عملاء طلبوا التحدث مع موظف.',
     empty: 'لا يوجد شيء بالانتظار',
@@ -95,6 +99,8 @@ const COPY = {
     order: 'الطلب',
     notConfirmed: 'دفع عند الاستلام، غير مؤكد',
     expired: 'انتهت مهلة الموافقة',
+    notDone: 'تمت الموافقة، لكن فريق لم ينفذ الإجراء. يرجى تنفيذه بنفسك إذا كان لا يزال مطلوباً.',
+    unclear: 'تمت الموافقة، لكننا غير متأكدين من التنفيذ. تحقق أولاً حتى لا يتكرر الإجراء.',
     noPhone: 'لا يوجد رقم هاتف محفوظ',
     confirmed: 'تم التأكيد',
     wantsCancel: 'يريد الإلغاء',
@@ -106,7 +112,7 @@ const COPY = {
     pressAgain: 'اضغط مرة أخرى للتأكيد',
     retry: 'حاول مرة أخرى',
     loadFailed: 'تعذر تحميل البيانات.',
-    approvedDone: 'تم حفظ الموافقة. لا يستطيع فريق تنفيذ الإجراءات بعد، يرجى تنفيذها في سلة.',
+    approvedDone: 'تمت الموافقة. يقوم فريق بالتنفيذ الآن. إذا تعذر ذلك فسيظهر الإجراء في قائمة اتصالات الفريق.',
     rejectedDone: 'تم الرفض.',
     confirmedDone: 'تم تأكيد الطلب في سلة.',
     cancelDone: 'تم وضع وسم على الطلب في سلة ولم يتم إلغاؤه. يرجى إلغاؤه في سلة بنفسك.',
@@ -282,10 +288,13 @@ function approvalItem(t: Copy, item: Approval): HTMLLIElement {
 function callItem(t: Copy, item: StaffCall): HTMLLIElement {
   const li = element('li');
   const id = encodeURIComponent(item.id);
-  if (item.source === 'expired_approval') {
+  if (item.source !== 'cod_flow') {
+    const failed = item.source === 'failed_action';
     li.append(
       element('p', 'title', item.title ?? ''),
-      element('p', 'hint', `${t.expired} · ${when(item.created_at)}`),
+      element('p', 'hint', `${failed ? '' : `${t.expired} · `}${when(item.created_at)}`),
+      ...(failed ? [element('p', '', item.state === 'not_done' ? t.notDone : t.unclear)] : []),
+      ...(item.details ?? []).map(({ label, value }) => element('p', 'hint', `${label}: ${value}`)),
       actionsRow(actionButton(t, t.dismiss, () => void act(`/staff-call-list/approval/${id}/dismiss`, {}, t.dismissedDone))),
     );
     return li;

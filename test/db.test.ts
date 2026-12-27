@@ -32,6 +32,7 @@ describe.skipIf(!url)('Postgres integration', () => {
       '008_release_demo_handoffs.sql',
       '009_cod_open_flows_index.sql',
       '010_agent_action_audit.sql',
+      '011_run_approved_actions.sql',
     ]);
     expect(await migrate(pool)).toEqual([]); // second run applies nothing
   });
@@ -363,6 +364,66 @@ describe.skipIf(!url)('Postgres integration', () => {
     await repo.markCodFlowSynced(answered);
     expect(await list(60_000, 60_000)).toEqual([]);
   });
+
+  it('runs an approved action once, even with many jobs at the same time', async () => {
+    const repo = new PgRepo(pool);
+    const calls: string[] = [];
+    let status = 200;
+    const http = { fetchFn: (async (u: any) => { calls.push(String(u)); return json({ messages: [{ id: 'w' }] }, status); }) as typeof fetch, sleep: async () => {} };
+    const q = await PgBossQueue.start(url!);
+    const svc = buildServices(testConfig(), repo, silentLog(), q, http);
+    await q.work(svc.handler);
+    const store = await repo.upsertStore('run-once-test');
+    const request = async () => {
+      await repo.createActionRequest({ storeId: store.id, agentId: 'r1-cod-confirmation', tool: 'whatsapp.send_text', risk: 'low', channel: 'dashboard', requestedBy: 'agent', inputEnc: svc.crypto.encrypt(JSON.stringify({ to: PHONE, text: 'hi' })) });
+      return (await repo.getPendingApprovals(store.id))[0]!.id;
+    };
+    const state = async (id: string) => (await pool.query('SELECT status, executed_at FROM action_requests WHERE id = $1', [id])).rows[0];
+    const first = await request();
+    await svc.approved.run(store.id, first); // not approved yet
+    expect(calls).toHaveLength(0);
+    expect(await repo.decideApproval(store.id, first, 'approved', 'salla:77')).toBe(true);
+    await svc.approved.start(store.id, first); // through the real queue
+    await Promise.all([1, 2, 3, 4, 5].map(() => svc.approved.run(store.id, first)));
+    for (let i = 0; i < 50 && (await state(first)).status !== 'executed'; i++) await new Promise((r) => setTimeout(r, 200));
+    await q.stop();
+    expect(calls).toHaveLength(1);
+    expect(await state(first)).toMatchObject({ status: 'executed', executed_at: expect.any(Date) });
+    expect((await pool.query("SELECT reason, result FROM audit_log WHERE action_request_id = $1 AND action = 'agent.action'", [first])).rows).toEqual([{ reason: 'approved', result: 'ok' }]);
+
+    // An unclear answer reaches the staff list and is never repeated.
+    status = 500;
+    const second = await request();
+    await repo.decideApproval(store.id, second, 'approved', 'salla:77');
+    await svc.approved.run(store.id, second);
+    await svc.approved.run(store.id, second);
+    expect(calls).toHaveLength(2);
+    expect(await repo.getStaffCallList(store.id)).toMatchObject([{ id: second, source: 'failed_action', state: 'unclear', input_enc: expect.any(String) }]);
+    expect(await repo.closeFailedAction(store.id + 1, second, 'x')).toBe(false);
+    expect(await repo.closeFailedAction(store.id, second, 'salla:77')).toBe(true);
+    expect(await repo.closeFailedAction(store.id, second, 'salla:77')).toBe(false);
+
+    // The app stopped after taking the request.
+    const third = await request();
+    await repo.decideApproval(store.id, third, 'approved', 'salla:77');
+    const waiting = async () => (await repo.listWaitingApprovedActions()).filter((r) => r.storeId === store.id);
+    expect(await waiting()).toEqual([]);
+    await pool.query("UPDATE approvals SET decided_at = now() - interval '2 minutes' WHERE action_request_id = $1", [third]);
+    expect(await waiting()).toEqual([{ storeId: store.id, id: third }]);
+    expect(await repo.claimApprovedAction(store.id, third)).toMatchObject({ tool: 'whatsapp.send_text', approvedAt: expect.any(Date) });
+    expect(await waiting()).toEqual([]);
+    expect(await repo.getStaffCallList(store.id)).toEqual([]);
+    await pool.query("UPDATE action_requests SET started_at = now() - interval '11 minutes' WHERE id = $1", [third]);
+    expect(await repo.getStaffCallList(store.id)).toMatchObject([{ id: third, state: 'unclear' }]);
+
+    // Requests approved before this version were done by hand, so the migration closes them.
+    const old = await request();
+    await repo.decideApproval(store.id, old, 'approved', 'salla:77');
+    await pool.query(readFileSync('migrations/011_run_approved_actions.sql', 'utf8'));
+    await svc.approved.run(store.id, old);
+    expect(calls).toHaveLength(2);
+    expect((await state(old)).status).toBe('closed');
+  }, 20000);
 
   it('puts handoffs of the old demo account back in the queue', async () => {
     const repo = new PgRepo(pool);

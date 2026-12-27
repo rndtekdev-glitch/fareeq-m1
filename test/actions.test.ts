@@ -183,7 +183,10 @@ describe('Audit', () => {
     const files = readdirSync('src', { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.ts'));
     const direct = files.filter((f) =>
       /\b(wa|whatsapp|salla)\.(send\w+|addOrderTag|updateOrderStatus|forTools|forStore)\(/.test(readFileSync(`src/${f}`, 'utf8')));
-    expect(direct.map((f) => f.replaceAll('\\', '/'))).toEqual(['core/actions.ts']);
+    expect(direct.map((f) => f.replaceAll('\\', '/'))).toEqual([
+      'core/actions.ts',
+      'core/approvals.ts', // hands the clients to a tool inside actions.run()
+    ]);
   });
 });
 

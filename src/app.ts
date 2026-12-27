@@ -9,6 +9,8 @@ import { CodService } from './cod/service.js';
 import { sweepCodFlows } from './cod/sweep.js';
 import type { Config } from './config.js';
 import { AgentActions } from './core/actions.js';
+import { ApprovedActions } from './core/approvals.js';
+import { registry } from './core/registry.js';
 import type { Repo } from './db/types.js';
 import { createJobHandler } from './jobs/handler.js';
 import { FieldCrypto } from './lib/crypto.js';
@@ -27,6 +29,7 @@ export interface AppServices {
   salla: SallaClient;
   wa: WhatsAppClient;
   actions: AgentActions;
+  approved: ApprovedActions;
   cod: CodService;
   handler: JobHandler;
 }
@@ -49,18 +52,15 @@ export function buildServices(
     log,
   });
   const salla = new SallaClient(cfg.SALLA_API_BASE, tokens, http, log);
-  const wa = new WhatsAppClient(
-    {
-      graphBase: cfg.META_GRAPH_BASE,
-      phoneNumberId: cfg.WA_PHONE_NUMBER_ID,
-      accessToken: cfg.WA_ACCESS_TOKEN,
-      templateName: cfg.WA_COD_TEMPLATE_NAME,
-      templateLang: cfg.WA_COD_TEMPLATE_LANG,
-      allowlist: cfg.allowlist,
-    },
-    http,
-    log,
-  );
+  const waConfig = {
+    graphBase: cfg.META_GRAPH_BASE,
+    phoneNumberId: cfg.WA_PHONE_NUMBER_ID,
+    accessToken: cfg.WA_ACCESS_TOKEN,
+    templateName: cfg.WA_COD_TEMPLATE_NAME,
+    templateLang: cfg.WA_COD_TEMPLATE_LANG,
+    allowlist: cfg.allowlist,
+  };
+  const wa = new WhatsAppClient(waConfig, http, log);
   const actions = new AgentActions({
     repo,
     crypto,
@@ -72,6 +72,18 @@ export function buildServices(
       cancelRequestedTag: cfg.COD_CANCEL_REQUESTED_TAG,
       codMessagesPerShopperPerDay: cfg.COD_MESSAGES_PER_SHOPPER_PER_DAY,
     }),
+  });
+  // Approved actions may cost money, so an unclear answer is never repeated.
+  const once: HttpOptions = { ...http, retryServerErrors: false };
+  const approved = new ApprovedActions({
+    repo,
+    crypto,
+    queue,
+    actions,
+    registry,
+    salla: new SallaClient(cfg.SALLA_API_BASE, tokens, once, log),
+    wa: new WhatsAppClient(waConfig, once, log),
+    log,
   });
   const cod = new CodService({
     repo,
@@ -86,8 +98,9 @@ export function buildServices(
     repo,
     crypto,
     cod,
-    sweepCod: async () => {
+    sweep: async () => {
       const now = new Date();
+      await approved.requeue();
       if (now.getUTCMinutes() % 30 === 0) await cod.resendAnswers(now);
       await sweepCodFlows({
         repo,
@@ -101,13 +114,14 @@ export function buildServices(
     },
     tokens,
     actions,
+    approved,
     media: wa,
     queue,
     log,
     demoStoreId: cfg.DEMO_STORE_ID,
   });
 
-  return { crypto, tokens, salla, wa, actions, cod, handler };
+  return { crypto, tokens, salla, wa, actions, approved, cod, handler };
 }
 
 /** Must load before the dashboard bundle, which calls the API as soon as it starts. */
@@ -119,7 +133,7 @@ export async function buildApp(
   repo: Repo,
   queue: Queue,
   log: Logger,
-  { crypto, actions, cod }: Pick<AppServices, 'crypto' | 'actions' | 'cod'>,
+  { crypto, actions, approved, cod }: Pick<AppServices, 'crypto' | 'actions' | 'approved' | 'cod'>,
   http: HttpOptions = {},
 ): Promise<FastifyInstance> {
   const signer = new SessionSigner(cfg.FIELD_ENCRYPTION_KEY);
@@ -164,7 +178,7 @@ export async function buildApp(
     // App API routes
     await app.register(
       async (scope): Promise<void> => {
-        await appApiRoutes(scope, repo, cfg.DEMO_STORE_ID, log, crypto, actions, cod, signer);
+        await appApiRoutes(scope, repo, cfg.DEMO_STORE_ID, log, crypto, actions, approved, cod, signer);
       },
       { prefix: '/app-api/v1' },
     );

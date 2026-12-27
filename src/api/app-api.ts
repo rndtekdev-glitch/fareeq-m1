@@ -8,6 +8,7 @@ import type { HandoffSummaryRow, PendingApproval, Repo, StaffCallListItem } from
 import { normalizePhone, type FieldCrypto } from '../lib/crypto.js';
 import type { Logger } from '../logger.js';
 import { ActionNotRunError, type AgentActions } from '../core/actions.js';
+import type { ApprovedActions } from '../core/approvals.js';
 import type { SessionSigner } from './session.js';
 
 declare module 'fastify' {
@@ -94,7 +95,11 @@ export interface StaffCallItemResponse {
   /** Salla order ID, or `null` for an expired approval. */
   order_id: string | null;
   title: string | null;
-  source: 'cod_flow' | 'expired_approval';
+  source: 'cod_flow' | 'expired_approval' | 'failed_action';
+  /** For `failed_action`: `not_done`, or `unclear` when it may have happened. */
+  state: string;
+  /** What the approval request asked for; `null` for a COD order or unreadable input. */
+  details: ApprovalItemResponse['details'];
   reason: string;
   name: string | null;
   /** International digits, e.g. `966500000001`. Only signed-in staff of the store get this. */
@@ -142,13 +147,21 @@ function formatApproval(crypto: FieldCrypto, item: PendingApproval): ApprovalIte
   };
 }
 
+const CALL_REASONS: Record<StaffCallListItem['source'], string> = {
+  cod_flow: 'COD order not confirmed',
+  expired_approval: 'Approval expired',
+  failed_action: 'Approved action not finished',
+};
+
 function formatStaffCall(crypto: FieldCrypto, item: StaffCallListItem): StaffCallItemResponse {
   return {
     id: item.id,
     order_id: item.salla_order_id,
     title: item.title,
     source: item.source,
-    reason: item.source === 'cod_flow' ? 'COD order not confirmed' : 'Approval expired',
+    reason: CALL_REASONS[item.source],
+    state: item.state,
+    details: item.input_enc ? readDetails(crypto, item.input_enc) : null,
     name: decryptOrNull(crypto, item.first_name_enc),
     phone: decryptOrNull(crypto, item.phone_enc),
     amount: item.total_amount,
@@ -180,6 +193,7 @@ export async function appApiRoutes(
   log: Logger,
   crypto: FieldCrypto,
   actions: AgentActions,
+  approved: ApprovedActions,
   cod: CodService,
   signer: SessionSigner,
 ): Promise<void> {
@@ -476,8 +490,17 @@ export async function appApiRoutes(
     try {
       const { id: actionRequestId } = approvalIdParamSchema.parse(request.params);
       const body = decideApprovalBodySchema.parse(request.body);
+      if (body.decision === 'approved') {
+        const item = (await repo.getPendingApprovals(request.storeId)).find(({ id }) => id === actionRequestId);
+        if (item && !(await actions.isRunning(request.storeId, item.agent_id))) {
+          return reply.status(409).send({
+            error: 'Fareeq is stopped for safety right now, so it cannot do this. The request is still waiting for you.',
+          });
+        }
+      }
       const success = await repo.decideApproval(request.storeId, actionRequestId, body.decision, request.actor);
       if (!success) return reply.status(404).send({ error: 'Approval not found or already decided' });
+      if (body.decision === 'approved') await approved.start(request.storeId, actionRequestId);
       return { success: true, decision: body.decision };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, 'POST /approvals/:id/decide', request.storeId);
@@ -516,7 +539,9 @@ export async function appApiRoutes(
   fastify.post('/staff-call-list/approval/:id/dismiss', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       const { id } = approvalIdParamSchema.parse(request.params);
-      const dismissed = await repo.decideApproval(request.storeId, id, 'expired', request.actor);
+      const dismissed =
+        (await repo.decideApproval(request.storeId, id, 'expired', request.actor)) ||
+        (await repo.closeFailedAction(request.storeId, id, request.actor));
       if (!dismissed) return reply.status(409).send({ error: 'This item is no longer on the list' });
       return { success: true };
     } catch (err: unknown) {

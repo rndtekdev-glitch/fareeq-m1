@@ -2,12 +2,13 @@ import { PgBoss } from 'pg-boss';
 import { createLogger, type Logger } from '../logger.js';
 
 /** Supported background job queue names. */
-export type JobName = 'salla.event' | 'meta.event' | 'handoff.notify' | 'cod.sweep';
+export type JobName = 'salla.event' | 'meta.event' | 'handoff.notify' | 'action.run' | 'cod.sweep';
 
 /** Minimal job payloads. Encrypted event payloads remain in Postgres. */
 export type JobData =
   | { eventId: number }
   | { handoffId: number; storeId: number }
+  | { actionRequestId: string; storeId: number }
   | Record<string, never>;
 
 /** Async worker callback invoked when a queued job is dequeued. */
@@ -43,6 +44,7 @@ export const JOB_NAMES: readonly JobName[] = [
   'salla.event',
   'meta.event',
   'handoff.notify',
+  'action.run',
   'cod.sweep',
 ];
 

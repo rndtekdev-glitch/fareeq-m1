@@ -127,6 +127,16 @@ export interface NewAgentAction {
   tool: string;
   target: string | null;
   shopperHash: string | null;
+  /** The approved request this action comes from. */
+  actionRequestId: string | null;
+}
+
+/** A request that staff approved, taken by one job to run. */
+export interface ApprovedAction {
+  agentId: string;
+  tool: string;
+  inputEnc: string;
+  approvedAt: Date;
 }
 
 export type KillSwitchScope = 'global' | 'store' | 'agent';
@@ -149,7 +159,7 @@ export interface TokenTx {
 export interface StaffCallListItem {
   id: string;
   store_id: number;
-  source: 'cod_flow' | 'expired_approval';
+  source: 'cod_flow' | 'expired_approval' | 'failed_action';
   salla_order_id: string | null;
   title: string | null;
   /** Numeric column returned as string by PostgreSQL to preserve decimal precision. */
@@ -158,6 +168,8 @@ export interface StaffCallListItem {
   state: string;
   phone_enc: string | null;
   first_name_enc: string | null;
+  /** Encrypted input of an approval request; `null` for a COD order. */
+  input_enc: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -361,6 +373,14 @@ export interface Repo {
     decision: ApprovalDecision,
     decidedBy: string,
   ): Promise<boolean>;
+
+  /** Takes an approved request to run it. Only one caller ever gets it; the others get `null`. */
+  claimApprovedAction(storeId: number, actionRequestId: string): Promise<ApprovedAction | null>;
+  finishApprovedAction(actionRequestId: string, status: 'executed' | 'not_done' | 'unclear'): Promise<void>;
+  /** Approved requests that no job has taken for a minute. */
+  listWaitingApprovedActions(): Promise<Array<{ storeId: number; id: string }>>;
+  /** Staff removed an approved action that did not finish from their list. */
+  closeFailedAction(storeId: number, actionRequestId: string, closedBy: string): Promise<boolean>;
 
   /** Reads kill switches, store status and usage without changing anything. */
   getActionState(storeId: number, agentId: string, shopperHash: string | null): Promise<ActionState>;

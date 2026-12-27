@@ -9,6 +9,7 @@ import type { DecisionResult } from '../core/policy.js';
 import type {
   ActionState,
   ApprovalDecision,
+  ApprovedAction,
   KillSwitchRow,
   KillSwitchScope,
   NewAgentAction,
@@ -466,7 +467,7 @@ export class PgRepo implements Repo {
   async getStaffCallList(storeId: number): Promise<StaffCallListItem[]> {
     try {
       const result = await this.pool.query<StaffCallListItem>(
-        `SELECT id, store_id, source, salla_order_id, title, total_amount, currency, state, phone_enc, first_name_enc, created_at, updated_at
+        `SELECT id, store_id, source, salla_order_id, title, total_amount, currency, state, phone_enc, first_name_enc, input_enc, created_at, updated_at
          FROM staff_call_list_view WHERE store_id = $1 ORDER BY created_at ASC`,
         [storeId],
       );
@@ -555,6 +556,74 @@ export class PgRepo implements Repo {
       throw err;
     } finally {
       client.release();
+    }
+  }
+
+  async claimApprovedAction(storeId: number, actionRequestId: string): Promise<ApprovedAction | null> {
+    try {
+      const result = await this.pool.query<{ agent_id: string; tool: string; input_enc: Buffer; decided_at: Date }>(
+        `UPDATE action_requests r SET status = 'executing', started_at = now()
+         FROM approvals a
+         WHERE r.id = $1 AND r.store_id = $2 AND r.status = 'approved'
+           AND a.action_request_id = r.id AND a.decision = 'approved'
+         RETURNING r.agent_id, r.tool, r.input_enc, a.decided_at`,
+        [actionRequestId, storeId],
+      );
+      const row = result.rows[0];
+      return row
+        ? { agentId: row.agent_id, tool: row.tool, inputEnc: row.input_enc.toString('utf8'), approvedAt: row.decided_at }
+        : null;
+    } catch (err: unknown) {
+      this.logError('claimApprovedAction', err, { storeId, actionRequestId });
+      throw err;
+    }
+  }
+
+  async finishApprovedAction(actionRequestId: string, status: 'executed' | 'not_done' | 'unclear'): Promise<void> {
+    try {
+      await this.pool.query(
+        `UPDATE action_requests SET status = $2, executed_at = CASE WHEN $2 = 'executed' THEN now() END
+         WHERE id = $1 AND status = 'executing'`,
+        [actionRequestId, status],
+      );
+    } catch (err: unknown) {
+      this.logError('finishApprovedAction', err, { actionRequestId, status });
+      throw err;
+    }
+  }
+
+  async listWaitingApprovedActions(): Promise<Array<{ storeId: number; id: string }>> {
+    try {
+      const result = await this.pool.query<{ store_id: string; id: string }>(
+        `SELECT r.store_id, r.id::text AS id FROM action_requests r
+         JOIN approvals a ON a.action_request_id = r.id
+         WHERE r.status = 'approved' AND a.decided_at < now() - interval '1 minute'
+         ORDER BY a.decided_at LIMIT 100`,
+      );
+      return result.rows.map((row) => ({ storeId: Number(row.store_id), id: row.id }));
+    } catch (err: unknown) {
+      this.logError('listWaitingApprovedActions', err, {});
+      throw err;
+    }
+  }
+
+  async closeFailedAction(storeId: number, actionRequestId: string, closedBy: string): Promise<boolean> {
+    try {
+      const result = await this.pool.query(
+        `WITH closed AS (
+           UPDATE action_requests SET status = 'closed'
+           WHERE id = $1 AND store_id = $2 AND (status IN ('not_done', 'unclear')
+             OR (status = 'executing' AND started_at < now() - interval '10 minutes'))
+           RETURNING id, store_id
+         )
+         INSERT INTO audit_log (store_id, actor, action, target, result, action_request_id)
+         SELECT store_id, $3, 'approval.close', 'action_request:' || id, 'ok', id FROM closed`,
+        [actionRequestId, storeId, closedBy],
+      );
+      return result.rowCount === 1;
+    } catch (err: unknown) {
+      this.logError('closeFailedAction', err, { storeId, actionRequestId });
+      throw err;
     }
   }
 
@@ -1058,9 +1127,9 @@ export class PgRepo implements Repo {
       const decision = evaluate(state);
       const result = { run: 'started', approve: 'waiting_for_approval', refuse: 'refused' }[decision.decision];
       const inserted = await client.query<{ id: string }>(
-        `INSERT INTO audit_log (store_id, actor, action, target, result, agent_id, tool, decision, reason, shopper_hash)
-         VALUES ($1, $2, 'agent.action', $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-        [action.storeId, action.actor, action.target, result, action.agentId, action.tool, decision.decision, decision.reason, action.shopperHash],
+        `INSERT INTO audit_log (store_id, actor, action, target, result, agent_id, tool, decision, reason, shopper_hash, action_request_id)
+         VALUES ($1, $2, 'agent.action', $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+        [action.storeId, action.actor, action.target, result, action.agentId, action.tool, decision.decision, decision.reason, action.shopperHash, action.actionRequestId],
       );
       await client.query('COMMIT');
       return { auditId: Number(inserted.rows[0]!.id), decision };

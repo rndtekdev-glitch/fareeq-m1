@@ -4,6 +4,7 @@ import { HUMAN_HANDOFF_AGENT_ID } from '../agents/handoff.js';
 import { THANK_YOU_AGENT_ID, THANK_YOU_MESSAGE } from '../agents/templates.js';
 import { CART_AGENT_ID } from '../agents/manifests.js';
 import type { AgentActions } from '../core/actions.js';
+import type { ApprovedActions } from '../core/approvals.js';
 import type { Repo, StoreAgent } from '../db/types.js';
 import { normalizePhone, type FieldCrypto } from '../lib/crypto.js';
 import { parseIntent } from '../lib/intent.js';
@@ -28,10 +29,11 @@ export interface HandlerDeps {
   repo: Repo;
   crypto: FieldCrypto;
   cod: CodService;
-  /** Sends due COD reminders and times out silent orders. */
-  sweepCod: () => Promise<void>;
+  /** Every minute: due COD reminders and timeouts, and approved actions that wait too long. */
+  sweep: () => Promise<void>;
   tokens: TokenManager;
   actions: AgentActions;
+  approved: ApprovedActions;
   /** Read-only: sending goes through `actions`. */
   media: Pick<WhatsAppClient, 'downloadMedia'>;
   queue: Queue;
@@ -120,12 +122,17 @@ function readHttpsReviewLink(value: string | null): string | null {
 export function createJobHandler(d: HandlerDeps): JobHandler {
   return async (name: JobName, data: JobData): Promise<void> => {
     if (name === 'cod.sweep') {
-      await d.sweepCod();
+      await d.sweep();
       return;
     }
     if (name === 'handoff.notify') {
       if (!('handoffId' in data)) throw new Error('Invalid handoff notification job payload');
       await handleHandoffNotification(d, data.storeId, data.handoffId);
+      return;
+    }
+    if (name === 'action.run') {
+      if (!('actionRequestId' in data)) throw new Error('Invalid approved action job payload');
+      await d.approved.run(data.storeId, data.actionRequestId);
       return;
     }
     if (!('eventId' in data)) throw new Error('Invalid webhook job payload');

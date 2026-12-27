@@ -5,6 +5,7 @@ import type { DecisionResult } from '../core/policy.js';
 import type {
   ActionState,
   ApprovalDecision,
+  ApprovedAction,
   KillSwitchRow,
   KillSwitchScope,
   NewAgentAction,
@@ -41,9 +42,20 @@ interface MemoryEventRecord extends WebhookEventRow {
 }
 
 interface MemoryApprovalRecord extends PendingApproval {
-  status: 'pending' | ApprovalDecision;
+  status: 'pending' | ApprovalDecision | 'executing' | 'executed' | 'not_done' | 'unclear' | 'closed';
   expiresAt: Date;
   decidedBy?: string;
+  decidedAt?: Date;
+  startedAt?: Date;
+}
+
+/** Same rule as `staff_call_list_view`: approved, but not done or not known to be done. */
+function isUnfinished(item: MemoryApprovalRecord): boolean {
+  return (
+    item.status === 'not_done' ||
+    item.status === 'unclear' ||
+    (item.status === 'executing' && item.startedAt!.getTime() < Date.now() - 10 * 60_000)
+  );
 }
 
 const DEFAULT_AGENTS: ReadonlyArray<Omit<StoreAgent, 'enabled'>> = [
@@ -348,26 +360,28 @@ export class MemoryRepo implements Repo {
         state: flow.state,
         phone_enc: flow.phoneEnc,
         first_name_enc: flow.firstNameEnc,
+        input_enc: null,
         created_at: flow.createdAt,
         updated_at: flow.updatedAt,
       }));
-    const expired = Array.from(this.approvals.values())
-      .filter((item) => item.status === 'pending' && item.expiresAt <= new Date())
+    const requests = Array.from(this.approvals.values())
+      .filter((item) => (item.status === 'pending' && item.expiresAt <= new Date()) || isUnfinished(item))
       .map((item): StaffCallListItem => ({
         id: item.id,
         store_id: item.store_id,
-        source: 'expired_approval',
+        source: item.status === 'pending' ? 'expired_approval' : 'failed_action',
         salla_order_id: null,
         title: item.tool,
         total_amount: null,
         currency: null,
-        state: 'expired',
+        state: item.status === 'pending' ? 'expired' : item.status === 'not_done' ? 'not_done' : 'unclear',
         phone_enc: null,
         first_name_enc: null,
+        input_enc: item.input_enc,
         created_at: item.created_at,
-        updated_at: item.expiresAt,
+        updated_at: item.startedAt ?? item.expiresAt,
       }));
-    return [...unconfirmed, ...expired].filter((item) => item.store_id === storeId);
+    return [...unconfirmed, ...requests].filter((item) => item.store_id === storeId);
   }
 
   /** @inheritdoc */
@@ -642,8 +656,8 @@ export class MemoryRepo implements Repo {
     return Array.from(this.approvals.values())
       .filter((item) => item.store_id === storeId && item.status === 'pending' && item.expiresAt > new Date())
       .map(
-        ({ status: _status, decidedBy: _decidedBy, expiresAt: _expiresAt, ...approval }): PendingApproval =>
-          approval,
+        ({ id, store_id, agent_id, tool, risk, reason, input_enc, created_at }): PendingApproval =>
+          ({ id, store_id, agent_id, tool, risk, reason, input_enc, created_at }),
       );
   }
 
@@ -680,6 +694,37 @@ export class MemoryRepo implements Repo {
     }
     item.status = decision;
     item.decidedBy = decidedBy;
+    item.decidedAt = new Date();
+    return true;
+  }
+
+  /** @inheritdoc */
+  async claimApprovedAction(storeId: number, actionRequestId: string): Promise<ApprovedAction | null> {
+    const item = this.approvals.get(actionRequestId);
+    if (!item?.decidedAt || item.store_id !== storeId || item.status !== 'approved') return null;
+    item.status = 'executing';
+    item.startedAt = new Date();
+    return { agentId: item.agent_id, tool: item.tool, inputEnc: item.input_enc, approvedAt: item.decidedAt };
+  }
+
+  /** @inheritdoc */
+  async finishApprovedAction(actionRequestId: string, status: 'executed' | 'not_done' | 'unclear'): Promise<void> {
+    const item = this.approvals.get(actionRequestId);
+    if (item?.status === 'executing') item.status = status;
+  }
+
+  /** @inheritdoc */
+  async listWaitingApprovedActions(): Promise<Array<{ storeId: number; id: string }>> {
+    return Array.from(this.approvals.values())
+      .filter((item) => item.status === 'approved' && item.decidedAt!.getTime() < Date.now() - 60_000)
+      .map((item) => ({ storeId: item.store_id, id: item.id }));
+  }
+
+  /** @inheritdoc */
+  async closeFailedAction(storeId: number, actionRequestId: string, _closedBy: string): Promise<boolean> {
+    const item = this.approvals.get(actionRequestId);
+    if (!item || item.store_id !== storeId || !isUnfinished(item)) return false;
+    item.status = 'closed';
     return true;
   }
 

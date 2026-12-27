@@ -97,7 +97,7 @@ Repository layout
 Part	Repository / service name
 API	fareeq-m1 (Railway service, Nixpacks builder)
 Worker	fareeq-worker (Railway service)
-Database migrations	001 to 010 in the repo. Live database had 001 to 003 on 10 December 2026. [CONFIRM] before deploying.
+Database migrations	001 to 011 in the repo. Live database had 001 to 003 on 10 December 2026. [CONFIRM] before deploying.
 Dashboard	Next.js export in the Fastify public folder
 Landing page	Separate Vercel project
 text

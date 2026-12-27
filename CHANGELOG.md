@@ -17,9 +17,11 @@
 - Limits: messages we start per shopper per day, and actions per agent per hour.
 - An answer given while Fareeq is stopped is saved, and Salla is told later (checked every 30 minutes, for up to 7 days).
 - Audit rows for agent on/off and agent settings changes.
+- Approved actions now run by themselves, at most once each (`src/core/approvals.ts`). The rules are checked again first.
+- An approved action that did not run, or may not have worked, goes to the staff call list with its details.
 - `npm run dev:login` prints a dashboard link for local work.
 - New settings: `SALLA_APP_ID` (**needed for login**), `COD_REMINDER_AFTER_MINUTES`, `COD_TIMEOUT_AFTER_MINUTES`, `COD_MESSAGES_PER_SHOPPER_PER_DAY`.
-- Migrations 007, 008, 009 and 010. **Run `npm run migrate` before starting this version.**
+- Migrations 007, 008, 009, 010 and 011. **Run `npm run migrate` before starting this version.**
 
 ### Fixed
 - Dashboard reads the correct store.
@@ -45,7 +47,7 @@
 - No current agent step needs approval, so the approval list stays empty until AI suggestions arrive (item 15).
 - Shopper opt-out is not stored yet, and Salla permissions are not checked before a call (Salla refuses it instead).
 - A COD order that arrives during a stop is not messaged later. It goes to the staff call list.
-- Approve only saves the decision. Fareeq does not run approved actions yet (item 13).
+- Before an approved action runs, Fareeq does not read the order again from Salla. If staff changed the order in between, Fareeq does not know.
 - The live lists are a script added to the built dashboard, because its Next.js source is not in this repo.
 - Login is tested with a stand-in for Salla, not yet inside the real Salla dashboard.
 - A reminder can still go out if the store cancelled the order in Salla after the first message.

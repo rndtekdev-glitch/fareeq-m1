@@ -17,7 +17,7 @@ Version 1 scope was approved by Awais on 2026-12-28. Item numbers are from [PLAN
 
 | Part | Now | Left to do |
 |---|---|---|
-| Approval queue | Decisions work, with dashboard buttons | The gate can create requests, but no current step needs one. Approved actions are not run (13) |
+| Approval queue | Staff approve, and the worker runs the action once after checking the rules again | Nothing asks for approval yet: AI suggestions (15). Read the order again from Salla before a change |
 | Audit log | Every agent action, plus staff buttons and settings | - |
 | Policy engine, kill switch, limits | Every agent action passes them | Live run (14); store shopper opt-out |
 | Dashboard login | Works with a stand-in for Salla | Live run (14) |

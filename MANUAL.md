@@ -124,6 +124,7 @@ Migrations currently in the repo:
 8. `migrations/008_release_demo_handoffs.sql`
 9. `migrations/009_cod_open_flows_index.sql`
 10. `migrations/010_agent_action_audit.sql`
+11. `migrations/011_run_approved_actions.sql`
 
 ---
 
@@ -517,7 +518,7 @@ The Railway `DATABASE_URL` is usually an internal hostname, so `railway run npm 
 node dist/db/migrate.js
 ```
 
-Confirm `001` to `010` are applied. Migrate before starting the new version.
+Confirm `001` to `011` are applied. Migrate before starting the new version.
 
 ### 6.8 Deploy the worker
 
@@ -619,6 +620,22 @@ FROM audit_log WHERE action = 'agent.action' ORDER BY id DESC LIMIT 50;
 ```
 
 `result` is `ok`, `failed`, `refused` or `waiting_for_approval`. `started` means the app stopped before it saved the result, so check whether the message arrived.
+
+### 8.2 Approved actions
+
+After staff press Approve, the worker checks the rules again and runs the action. It never runs one twice.
+
+| `action_requests.status` | Meaning |
+|---|---|
+| `pending` | Waiting for staff. After 24 hours it moves to the staff call list |
+| `approved` | Waiting for the worker. If the worker is off for more than an hour, the action is not run |
+| `executing` | Running now. After 10 minutes it shows as "not sure it worked" |
+| `executed` | Done |
+| `not_done` | It did not happen (a rule, the kill switch, or Salla/Meta said no). Staff can do it by hand |
+| `unclear` | It may have happened. **Check first**, then do it by hand if needed |
+| `rejected`, `expired`, `closed` | Finished without running |
+
+Do not set a row back to `approved` by hand if it is `unclear` or `executing`. The action could happen twice.
 
 ---
 
