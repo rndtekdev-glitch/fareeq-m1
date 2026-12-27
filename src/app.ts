@@ -5,6 +5,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { appApiRoutes } from './api/app-api.js';
 import { SessionSigner, sessionRoutes } from './api/session.js';
 import { CodService } from './cod/service.js';
+import { sweepCodFlows } from './cod/sweep.js';
 import type { Config } from './config.js';
 import type { Repo } from './db/types.js';
 import { createJobHandler } from './jobs/handler.js';
@@ -71,6 +72,16 @@ export function buildServices(
     repo,
     crypto,
     cod,
+    sweepCod: () =>
+      sweepCodFlows({
+        repo,
+        crypto,
+        wa,
+        log,
+        reminderAfterMs: cfg.COD_REMINDER_AFTER_MINUTES * 60_000,
+        timeoutAfterMs: cfg.COD_TIMEOUT_AFTER_MINUTES * 60_000,
+        needsOpenWindow: !cfg.WA_COD_TEMPLATE_NAME,
+      }),
     tokens,
     wa,
     queue,

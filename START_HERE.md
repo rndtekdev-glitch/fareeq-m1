@@ -34,4 +34,4 @@ sends thank-you messages, and passes customers to store staff.
 
 ## Warning
 
-The dashboard API has **no real login yet** (item 5). Do not put real customer data behind a public URL.
+Login is not yet tested inside the real Salla dashboard. Do that (item 14) before you use real customer data.

@@ -1,5 +1,7 @@
 # Fareeq Agent Audit and CEO Demo Guide
 
+> Old audit, kept for history. Login and COD timeouts were added later. See [the current status](14-roadmap-and-status.md).
+
 Audit scope: the checked-out `feature/agents-fix` branch. This is a code audit, not a claim that the currently deployed service is running this branch. No service/browser was started and no production environment or database was changed.
 
 ## Executive summary

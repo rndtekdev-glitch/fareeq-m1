@@ -26,6 +26,8 @@ export interface HandlerDeps {
   repo: Repo;
   crypto: FieldCrypto;
   cod: CodService;
+  /** Sends due COD reminders and times out silent orders. */
+  sweepCod: () => Promise<void>;
   tokens: TokenManager;
   wa: WhatsAppClient;
   queue: Queue;
@@ -113,6 +115,10 @@ function readHttpsReviewLink(value: string | null): string | null {
  */
 export function createJobHandler(d: HandlerDeps): JobHandler {
   return async (name: JobName, data: JobData): Promise<void> => {
+    if (name === 'cod.sweep') {
+      await d.sweepCod();
+      return;
+    }
     if (name === 'handoff.notify') {
       if (!('handoffId' in data)) throw new Error('Invalid handoff notification job payload');
       await handleHandoffNotification(d, data.storeId, data.handoffId);

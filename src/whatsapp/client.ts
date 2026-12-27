@@ -22,6 +22,8 @@ export interface CodButtonsMessage {
   /** Formatted currency total (e.g. `175.47 SAR`). */
   totalText: string;
   firstName: string | null;
+  /** Marks the button message as a reminder. A template keeps its approved text. */
+  reminder?: boolean;
 }
 
 /** Configuration for {@link WhatsAppClient}. */
@@ -184,7 +186,7 @@ export class WhatsAppClient {
       interactive: {
         type: 'button',
         body: {
-          text: `${hello} طلبك رقم ${m.orderRef} بمبلغ ${m.totalText} قيد التأكيد. الرجاء تأكيد الطلب أو إلغاؤه.`,
+          text: `${m.reminder ? 'تذكير: ' : ''}${hello} طلبك رقم ${m.orderRef} بمبلغ ${m.totalText} قيد التأكيد. الرجاء تأكيد الطلب أو إلغاؤه.`,
         },
         action: {
           buttons: [

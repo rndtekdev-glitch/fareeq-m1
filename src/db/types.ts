@@ -37,6 +37,16 @@ export interface CodFlowRow {
   sallaSynced: boolean;
 }
 
+/** An unanswered COD flow, with what the reminder job needs to know about its shopper. */
+export interface OpenCodFlow {
+  flow: CodFlowRow;
+  /** When the flow entered its current state. */
+  updatedAt: Date;
+  /** Last WhatsApp text or voice message from this shopper. */
+  lastInboundAt: Date | null;
+  handoffOpen: boolean;
+}
+
 /** Input payload for creating a new COD confirmation flow. */
 export interface NewCodFlow {
   storeId: number;
@@ -248,6 +258,12 @@ export interface Repo {
     to: CodState,
     extra?: CodFlowTransitionExtra,
   ): Promise<boolean>;
+
+  /**
+   * Pages through `new`, `awaiting` and `reminded` flows of active stores that have not changed
+   * since `idleSince`, in ID order.
+   */
+  listOpenCodFlows(idleSince: Date, afterId: number, limit: number): Promise<OpenCodFlow[]>;
 
   /** Fetches pending staff follow-up items from `staff_call_list_view` for a store. */
   getStaffCallList(storeId: number): Promise<StaffCallListItem[]>;

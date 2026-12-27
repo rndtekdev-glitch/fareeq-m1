@@ -9,6 +9,7 @@ import type {
   AuditEntry,
   CodFlowRow,
   CodFlowTransitionExtra,
+  OpenCodFlow,
   ConversationMessageRow,
   ConversationRow,
   HandoffDetailRow,
@@ -422,6 +423,35 @@ export class PgRepo implements Repo {
       return (result.rowCount ?? 0) === 1;
     } catch (err: unknown) {
       this.logError('transitionCodFlow', err, { flowId: id, from, to });
+      throw err;
+    }
+  }
+
+  async listOpenCodFlows(idleSince: Date, afterId: number, limit: number): Promise<OpenCodFlow[]> {
+    try {
+      const result = await this.pool.query<
+        PgCodFlowRow & { updated_at: Date; last_inbound_at: Date | null; handoff_open: boolean }
+      >(
+        `SELECT f.*,
+           (SELECT max(m.created_at) FROM conversation_messages m
+             WHERE m.conversation_id = c.id AND m.direction = 'inbound') AS last_inbound_at,
+           EXISTS (SELECT 1 FROM handoffs h
+             WHERE h.conversation_id = c.id AND h.status IN ('pending', 'assigned')) AS handoff_open
+         FROM cod_flows f
+         JOIN stores s ON s.id = f.store_id AND s.status = 'active'
+         LEFT JOIN conversations c ON c.store_id = f.store_id AND c.customer_phone_hash = f.phone_hash
+         WHERE f.state IN ('new', 'awaiting', 'reminded') AND f.updated_at <= $1 AND f.id > $2
+         ORDER BY f.id LIMIT $3`,
+        [idleSince, afterId, limit],
+      );
+      return result.rows.map((row) => ({
+        flow: toFlow(row),
+        updatedAt: row.updated_at,
+        lastInboundAt: row.last_inbound_at,
+        handoffOpen: row.handoff_open,
+      }));
+    } catch (err: unknown) {
+      this.logError('listOpenCodFlows', err, {});
       throw err;
     }
   }

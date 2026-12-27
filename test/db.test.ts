@@ -1,4 +1,5 @@
 // Integration tests against a real Postgres. Run with TEST_DATABASE_URL set (see README "Run tests").
+import { readFileSync } from 'node:fs';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { migrate } from '../src/db/migrate.js';
@@ -29,6 +30,7 @@ describe.skipIf(!url)('Postgres integration', () => {
       '006_human_handoff.sql',
       '007_reliability_and_approvals.sql',
       '008_release_demo_handoffs.sql',
+      '009_cod_open_flows_index.sql',
     ]);
     expect(await migrate(pool)).toEqual([]); // second run applies nothing
   });
@@ -276,6 +278,43 @@ describe.skipIf(!url)('Postgres integration', () => {
     expect(await repo.getCodFlowByOrder(store.id, 'o1')).toMatchObject({ id: flow.id, sallaSynced: false });
     await repo.markCodFlowSynced(flow.id);
     expect((await repo.getCodFlow(flow.id))!.sallaSynced).toBe(true);
+  });
+
+  it('lists only open COD flows of active stores, with the shopper context', async () => {
+    const repo = new PgRepo(pool);
+    const store = await repo.upsertStore('sweep-test');
+    const add = async (order: string, phoneHash: string, state: 'awaiting' | 'confirmed' = 'awaiting') =>
+      (await repo.createCodFlow({ storeId: store.id, sallaOrderId: order, orderRef: order, totalAmount: 10, currency: 'SAR', state, phoneEnc: 'x', phoneHash, firstNameEnc: null, deleteAfter: null }))!.id;
+    const talking = await add('s1', 'hash-talking');
+    const silent = await add('s2', 'hash-silent');
+    await add('s3', 'hash-silent', 'confirmed');
+    const conversation = await repo.getOrCreateConversation(store.id, 'enc', 'hash-talking');
+    await repo.recordConversationMessage({ storeId: store.id, conversationId: conversation.id, providerMessageId: 'sw-1', idempotencyKey: 'sw-1', direction: 'inbound', sender: 'customer', type: 'text', bodyEnc: 'x', status: 'received' });
+    await pool.query(`INSERT INTO handoffs (store_id, conversation_id, source_message_id, reason_enc) VALUES ($1,$2,'sw-1','x')`, [store.id, conversation.id]);
+
+    const mine = async (idleSince: Date, afterId = 0) =>
+      (await repo.listOpenCodFlows(idleSince, afterId, 1000)).filter((item) => item.flow.storeId === store.id);
+    const soon = new Date(Date.now() + 60_000);
+    expect(await mine(soon)).toMatchObject([
+      { flow: { id: talking, totalAmount: 10 }, handoffOpen: true, lastInboundAt: expect.any(Date), updatedAt: expect.any(Date) },
+      { flow: { id: silent }, handoffOpen: false, lastInboundAt: null },
+    ]);
+    expect(await mine(soon, talking)).toHaveLength(1);
+    expect(await mine(new Date(Date.now() - 60_000))).toHaveLength(0);
+
+    expect(await repo.transitionCodFlow(silent, 'awaiting', 'unconfirmed')).toBe(true);
+    expect(await repo.getStaffCallList(store.id)).toMatchObject([{ source: 'cod_flow', salla_order_id: 's2' }]);
+    await repo.setStoreStatus(store.id, 'uninstalled');
+    expect(await mine(soon)).toHaveLength(0);
+  });
+
+  it('puts handoffs of the old demo account back in the queue', async () => {
+    const repo = new PgRepo(pool);
+    const store = await repo.upsertStore('demo-handoff-test');
+    const conversation = await repo.getOrCreateConversation(store.id, 'enc', 'hash-demo');
+    await pool.query(`INSERT INTO handoffs (store_id, conversation_id, source_message_id, reason_enc, status, claimed_by, claimed_at) VALUES ($1,$2,'d-1','x','assigned','merchant@demo.com',now())`, [store.id, conversation.id]);
+    await pool.query(readFileSync('migrations/008_release_demo_handoffs.sql', 'utf8'));
+    expect(await repo.listHandoffs(store.id)).toMatchObject([{ status: 'pending', claimedBy: null }]);
   });
 
   it('delivers a job through pg-boss to the worker handler', async () => {

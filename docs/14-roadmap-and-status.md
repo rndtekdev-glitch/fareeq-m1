@@ -6,8 +6,8 @@ Version 1 scope was approved by Awais on 2026-12-28. Item numbers are from [PLAN
 
 | Agent | Now | Left to do |
 |---|---|---|
-| R1 COD confirmation | Works in tests; retries are safe | Reminder and timeout (10), live run (14) |
-| Human handoff | Works in tests, with an inbox | Real staff login (5) |
+| R1 COD confirmation | Works in tests, with reminder and timeout | Live run (14) |
+| Human handoff | Works in tests, with an inbox and real login | Live run (14) |
 | Thank-you message | Works in tests | Live run (14) |
 | R2 cart recovery | One basic message, no on/off or consent | Item 17 |
 | R4 revenue numbers | Not started | Item 18 |
@@ -20,7 +20,7 @@ Version 1 scope was approved by Awais on 2026-12-28. Item numbers are from [PLAN
 | Approval queue | Decisions work | Nothing creates requests, and approved actions are not run (12, 13) |
 | Audit log | COD, tokens, handoff, approvals | Every agent action (12) |
 | Policy engine, tool registry, kill switch | Code only, **not connected** | Item 12 |
-| Dashboard login | **Missing** | Item 5 |
+| Dashboard login | Works with a stand-in for Salla | Live run (14) |
 
 ## Version 2 (out of scope now)
 

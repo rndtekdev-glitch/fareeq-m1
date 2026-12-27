@@ -29,6 +29,10 @@ const envSchema = z.object({
   COD_CONFIRMED_TAG: z.string().default('COD-confirmed'),
   COD_CANCEL_REQUESTED_TAG: z.string().default('COD-cancel-requested'),
   COD_CONFIRMED_STATUS_SLUG: z.string().default(''),
+  /** Minutes without an answer before the one reminder. */
+  COD_REMINDER_AFTER_MINUTES: z.coerce.number().int().min(1).max(720).default(120),
+  /** Minutes after the reminder before the order goes to the staff call list. */
+  COD_TIMEOUT_AFTER_MINUTES: z.coerce.number().int().min(1).max(1440).default(240),
 
   META_GRAPH_BASE: z.string().url().default('https://graph.facebook.com/v23.0'),
   META_APP_SECRET: z.string().min(1),

@@ -3,12 +3,12 @@ item,section,title,status,evidence,notes
 2,a,Refuse non-Signature Salla strategies,done,test/signatures.test.ts,
 3,a,CI and npm start,partial,All CI commands pass locally,CI itself has not run; branch is not pushed
 4,a,Missing docs,done,Build guide followed on a clean clone,
-5,b,Real dashboard login,todo,,Read the exact Salla token format first
+5,b,Real dashboard login,done,test/session.test.ts; browser check with a stand-in Salla page,Needs SALLA_APP_ID; not yet run inside real Salla (item 14)
 6,b,Never lose a webhook,done,test/reliability.test.ts; test/db.test.ts,
 7,b,Never lose a COD message or tag,done,test/reliability.test.ts,Rare double send is still possible
 8,b,Fix approvals,done,test/db.test.ts,Older rows still hold plain text
 9,b,Remove fake data; merchant id in logs,done,test/reliability.test.ts,
-10,c,COD reminder and timeout,todo,,Fills the staff call list
+10,c,COD reminder and timeout,done,test/cod-sweep.test.ts; test/db.test.ts; real worker run on local Postgres,Not yet run with live WhatsApp (item 14)
 11,c,Live dashboard with buttons,todo,,Needs the Next.js source
 12,c,"Connect policy engine, kill switch, limits, audit",todo,,
 13,c,Run approved actions once,todo,,

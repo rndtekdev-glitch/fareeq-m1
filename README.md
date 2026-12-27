@@ -97,7 +97,7 @@ Repository layout
 Part	Repository / service name
 API	fareeq-m1 (Railway service, Nixpacks builder)
 Worker	fareeq-worker (Railway service)
-Database migrations	001 to 007 in the repo. Live database had 001 to 003 on 10 December 2026. [CONFIRM] before deploying.
+Database migrations	001 to 009 in the repo. Live database had 001 to 003 on 10 December 2026. [CONFIRM] before deploying.
 Dashboard	Next.js export in the Fastify public folder
 Landing page	Separate Vercel project
 text
@@ -198,7 +198,7 @@ No security or compliance certification is claimed.
 Known limitations
 Limitation	Detail	Resolution
 Meta Sandbox	WhatsApp messages reach verified test numbers only.	Complete Meta Business Verification and move to production.
-Dashboard live data	Fixed on build/v1: the API looked up the wrong store id. Staff Call List stays empty until COD timeouts are built.	PLAN.md items 10 and 11.
+Dashboard live data	Fixed on build/v1: the API looked up the wrong store id. Unanswered COD orders reach the Staff Call List after the timeout.	PLAN.md item 11.
 
 Likely causes of the dashboard issue (to check, not yet confirmed):
 

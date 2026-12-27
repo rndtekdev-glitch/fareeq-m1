@@ -219,6 +219,7 @@ export class CodService {
         return 'ignored';
       }
 
+      const seenState = flow.state;
       const event = parsed.action === 'confirm' ? 'shopper_confirm' : 'shopper_cancel';
       const answeredState = parsed.action === 'confirm' ? 'confirmed' : 'cancel_requested';
       // The answer is saved before Salla is called. If Salla failed, the retry resumes here.
@@ -236,7 +237,10 @@ export class CodService {
           { closed: true },
         );
         if (!wonTransition) {
-          return 'ignored';
+          // The reminder job may have moved the order just now. Its new state still takes an answer.
+          const fresh = await this.d.repo.getCodFlow(flow.id);
+          const moved = fresh && fresh.state !== seenState && nextState(fresh.state, event);
+          return moved ? await this.onButtonReply(reply) : 'ignored';
         }
       }
 

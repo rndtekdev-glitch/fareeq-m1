@@ -120,6 +120,8 @@ Migrations currently in the repo:
 5. `migrations/005_seed_thank_you_agent.sql`
 6. `migrations/006_human_handoff.sql`
 7. `migrations/007_reliability_and_approvals.sql`
+8. `migrations/008_release_demo_handoffs.sql`
+9. `migrations/009_cod_open_flows_index.sql`
 
 ---
 
@@ -510,7 +512,7 @@ The Railway `DATABASE_URL` is usually an internal hostname, so `railway run npm 
 node dist/db/migrate.js
 ```
 
-Confirm `001` to `007` are applied. Migrate before starting the new version.
+Confirm `001` to `009` are applied. Migrate before starting the new version.
 
 ### 6.8 Deploy the worker
 
@@ -580,7 +582,7 @@ flowchart LR
 | Salla tag not written | App has `orders.read_write`, and the store token was saved after install. |
 | Store token missing after install | Check API logs for `app.store.authorize`, then uninstall and reinstall on the demo store. |
 | Checkout fails on the demo store | Enable cash on delivery and shipping rates. |
-| Dashboard shows 0 | Older versions looked up the wrong store id. Deploy a version that includes `build/v1`. Staff Call List stays empty until COD timeouts are built (PLAN.md item 10). |
+| Dashboard shows 0 | Older versions looked up the wrong store id. Deploy a version that includes `build/v1`. |
 | Railway build fails with no start command | `package.json` must contain `"start": "node dist/api.js"`. |
 | Railway API starts then crashes | A required Railway variable is missing, or migrations have not been run. |
 

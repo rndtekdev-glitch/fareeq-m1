@@ -4,6 +4,7 @@ import type {
   AuditEntry,
   CodFlowRow,
   CodFlowTransitionExtra,
+  OpenCodFlow,
   ConversationMessageRow,
   ConversationRow,
   HandoffDetailRow,
@@ -65,6 +66,8 @@ const DEFAULT_AGENTS: ReadonlyArray<Omit<StoreAgent, 'enabled'>> = [
   },
 ];
 
+type MemoryCodFlow = CodFlowRow & { deleteAfter: Date | null; createdAt: Date; updatedAt: Date };
+
 /**
  * In-memory implementation of {@link Repo} for unit and end-to-end tests.
  * Mirrors {@link PgRepo} semantics (idempotent webhook recording, per-store locking,
@@ -76,7 +79,7 @@ export class MemoryRepo implements Repo {
   readonly queuedEvents = new Set<number>();
   readonly stores = new Map<number, StoreRow>();
   readonly tokens = new Map<number, TokenRow>();
-  readonly flows = new Map<number, CodFlowRow & { deleteAfter: Date | null }>();
+  readonly flows = new Map<number, MemoryCodFlow>();
   readonly audits: AuditEntry[] = [];
   readonly agentOverrides = new Map<string, boolean>();
   readonly thankYouReviewLinks = new Map<number, string>();
@@ -224,7 +227,7 @@ export class MemoryRepo implements Repo {
         return null;
       }
     }
-    const row: CodFlowRow & { deleteAfter: Date | null } = {
+    const row: MemoryCodFlow = {
       id: this.flowSeq++,
       storeId: flow.storeId,
       sallaOrderId: flow.sallaOrderId,
@@ -238,6 +241,8 @@ export class MemoryRepo implements Repo {
       waMessageId: null,
       sallaSynced: false,
       deleteAfter: flow.deleteAfter,
+      createdAt: new Date(),
+      updatedAt: new Date(),
     };
     this.flows.set(row.id, row);
     return row;
@@ -274,6 +279,7 @@ export class MemoryRepo implements Repo {
       return false;
     }
     flow.state = to;
+    flow.updatedAt = new Date();
     if (extra?.waMessageId) {
       flow.waMessageId = extra.waMessageId;
     }
@@ -281,8 +287,54 @@ export class MemoryRepo implements Repo {
   }
 
   /** @inheritdoc */
+  async listOpenCodFlows(idleSince: Date, afterId: number, limit: number): Promise<OpenCodFlow[]> {
+    return Array.from(this.flows.values())
+      .filter(
+        (flow) =>
+          ['new', 'awaiting', 'reminded'].includes(flow.state) &&
+          flow.updatedAt <= idleSince &&
+          flow.id > afterId &&
+          this.stores.get(flow.storeId)?.status === 'active',
+      )
+      .sort((a, b) => a.id - b.id)
+      .slice(0, limit)
+      .map((flow) => {
+        const conversation = Array.from(this.conversations.values()).find(
+          (item) => item.storeId === flow.storeId && item.customerPhoneHash === flow.phoneHash,
+        );
+        const inbound = Array.from(this.conversationMessages.values())
+          .filter((m) => m.conversationId === conversation?.id && m.direction === 'inbound')
+          .map((m) => m.createdAt.getTime());
+        return {
+          flow: { ...flow },
+          updatedAt: flow.updatedAt,
+          lastInboundAt: inbound.length > 0 ? new Date(Math.max(...inbound)) : null,
+          handoffOpen: Array.from(this.handoffs.values()).some(
+            (h) => h.conversationId === conversation?.id && h.status !== 'resolved',
+          ),
+        };
+      });
+  }
+
+  /** @inheritdoc */
   async getStaffCallList(storeId: number): Promise<StaffCallListItem[]> {
-    return this.staffCallItems.filter((item) => item.store_id === storeId);
+    const unconfirmed = Array.from(this.flows.values())
+      .filter((flow) => flow.state === 'unconfirmed')
+      .map((flow): StaffCallListItem => ({
+        id: String(flow.id),
+        store_id: flow.storeId,
+        source: 'cod_flow',
+        salla_order_id: flow.sallaOrderId,
+        title: flow.orderRef,
+        total_amount: flow.totalAmount === null ? null : String(flow.totalAmount),
+        currency: flow.currency,
+        state: flow.state,
+        phone_enc: flow.phoneEnc,
+        first_name_enc: flow.firstNameEnc,
+        created_at: flow.createdAt,
+        updated_at: flow.updatedAt,
+      }));
+    return [...unconfirmed, ...this.staffCallItems].filter((item) => item.store_id === storeId);
   }
 
   /** @inheritdoc */

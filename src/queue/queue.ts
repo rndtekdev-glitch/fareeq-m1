@@ -2,10 +2,13 @@ import { PgBoss } from 'pg-boss';
 import { createLogger, type Logger } from '../logger.js';
 
 /** Supported background job queue names. */
-export type JobName = 'salla.event' | 'meta.event' | 'handoff.notify';
+export type JobName = 'salla.event' | 'meta.event' | 'handoff.notify' | 'cod.sweep';
 
 /** Minimal job payloads. Encrypted event payloads remain in Postgres. */
-export type JobData = { eventId: number } | { handoffId: number; storeId: number };
+export type JobData =
+  | { eventId: number }
+  | { handoffId: number; storeId: number }
+  | Record<string, never>;
 
 /** Async worker callback invoked when a queued job is dequeued. */
 export type JobHandler = (name: JobName, data: JobData) => Promise<void>;
@@ -36,7 +39,12 @@ export class InlineQueue implements Queue {
 }
 
 /** Canonical list of queues provisioned on worker/API startup. */
-export const JOB_NAMES: readonly JobName[] = ['salla.event', 'meta.event', 'handoff.notify'];
+export const JOB_NAMES: readonly JobName[] = [
+  'salla.event',
+  'meta.event',
+  'handoff.notify',
+  'cod.sweep',
+];
 
 /**
  * PostgreSQL-backed durable job queue powered by `pg-boss` with exponential backoff retries.
@@ -87,9 +95,7 @@ export class PgBossQueue implements Queue {
       this.log.error(
         {
           queue: name,
-          ...( 'eventId' in data
-            ? { eventId: data.eventId }
-            : { handoffId: data.handoffId, storeId: data.storeId }),
+          ...data, // IDs only: see JobData.
           errorName: err instanceof Error ? err.name : 'UnknownError',
         },
         'failed to enqueue job',
@@ -119,6 +125,12 @@ export class PgBossQueue implements Queue {
       );
       throw err;
     }
+  }
+
+  /** Starts the every-minute COD reminder/timeout job. Safe to call from several workers. */
+  async scheduleCodSweep(): Promise<void> {
+    // No retries: the next minute runs it again.
+    await this.boss.schedule('cod.sweep', '* * * * *', {}, { retryLimit: 0 });
   }
 
   /** Gracefully stops the underlying `pg-boss` instance. */
