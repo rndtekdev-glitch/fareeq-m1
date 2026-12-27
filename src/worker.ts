@@ -12,8 +12,8 @@ async function startWorker(): Promise<void> {
   let queue: PgBossQueue | undefined;
 
   try {
-    const { handler } = buildServices(cfg, new PgRepo(pool, log), log);
     queue = await PgBossQueue.start(cfg.DATABASE_URL, log);
+    const { handler } = buildServices(cfg, new PgRepo(pool, log), log, queue);
     await queue.work(handler);
     log.info({ mode: cfg.APP_MODE }, 'worker started (demo store only)');
 

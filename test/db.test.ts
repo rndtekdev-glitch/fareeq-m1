@@ -6,26 +6,202 @@ import { PgRepo } from '../src/db/pgRepo.js';
 import { FieldCrypto } from '../src/lib/crypto.js';
 import { TokenManager } from '../src/salla/tokens.js';
 import { PgBossQueue } from '../src/queue/queue.js';
-import { fakeFetch, json, KEY_A, KEY_B } from './helpers.js';
+import { buildApp, buildServices } from '../src/app.js';
+import { InlineQueue } from '../src/queue/queue.js';
+import { assertDisposableTestDatabase } from './dbGuard.js';
+import { DEMO, fakeFetch, json, KEY_A, KEY_B, metaSig, PHONE, silentLog, testConfig } from './helpers.js';
 
 const url = process.env.TEST_DATABASE_URL;
 
 describe.skipIf(!url)('Postgres integration', () => {
   let pool: pg.Pool;
   beforeAll(async () => {
+    assertDisposableTestDatabase(url); // must stay ahead of the DROP SCHEMA below
     pool = new pg.Pool({ connectionString: url });
     await pool.query('DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;');
     await pool.query('DROP SCHEMA IF EXISTS pgboss CASCADE;');
-    expect(await migrate(pool)).toEqual(['001_init.sql', '002_plugin_core.sql']);
+    expect(await migrate(pool)).toEqual([
+      '001_init.sql',
+      '002_plugin_core.sql',
+      '003_staff_call_list_view.sql',
+      '004_seed_cod_agent.sql',
+      '005_seed_thank_you_agent.sql',
+      '006_human_handoff.sql',
+    ]);
     expect(await migrate(pool)).toEqual([]); // second run applies nothing
   });
-  afterAll(async () => { await pool.end(); });
+  afterAll(async () => { await pool?.end(); });
 
   it('records each webhook event once (idempotency key is unique)', async () => {
     const repo = new PgRepo(pool);
     const e = { source: 'salla' as const, key: 'salla:order.created:1:9:t', event: 'order.created', merchantId: '1', payloadEnc: 'x' };
     const results = await Promise.all([repo.recordEvent(e), repo.recordEvent(e), repo.recordEvent(e)]);
     expect(results.filter((r) => r !== null)).toHaveLength(1);
+  });
+
+  it('seeds the COD agent version required by store-agent settings', async () => {
+    const repo = new PgRepo(pool);
+    const store = await repo.upsertStore('cod-agent-seed-test');
+
+    expect(await repo.toggleStoreAgent(store.id, 'r1-cod-confirmation', false)).toBe(true);
+    await expect(
+      pool.query(
+        "SELECT manifest->>'id' AS id FROM agents WHERE id = 'r1-cod-confirmation' AND version = '1.0.0'",
+      ),
+    ).resolves.toMatchObject({ rows: [{ id: 'r1-cod-confirmation' }] });
+    await expect(repo.getStoreAgents(store.id)).resolves.toContainEqual(
+      expect.objectContaining({ id: 'r1-cod-confirmation', enabled: false }),
+    );
+  });
+
+  it('seeds the thank-you agent, persists its store review link, and claims each order once', async () => {
+    const repo = new PgRepo(pool);
+    const store = await repo.upsertStore('thank-you-agent-seed-test');
+    const agents = await repo.getStoreAgents(store.id);
+
+    expect(agents).toContainEqual(
+      expect.objectContaining({ id: 'l1-thank-you', enabled: true }),
+    );
+    expect(await repo.getThankYouReviewLink(store.id)).toBeNull();
+
+    await repo.setThankYouReviewLink(store.id, 'https://shop.example/reviews');
+    expect(await repo.getThankYouReviewLink(store.id)).toBe('https://shop.example/reviews');
+    const otherStore = await repo.upsertStore('thank-you-agent-other-store');
+    expect(await repo.getThankYouReviewLink(otherStore.id)).toBeNull();
+    await repo.setThankYouReviewLink(store.id, null);
+    expect(await repo.getThankYouReviewLink(store.id)).toBeNull();
+
+    const claims = await Promise.all([
+      repo.claimThankYouDelivery(store.id, 'order-1'),
+      repo.claimThankYouDelivery(store.id, 'order-1'),
+      repo.claimThankYouDelivery(store.id, 'order-1'),
+    ]);
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    await repo.finishThankYouDelivery(store.id, 'order-1', 'sent');
+    expect(await repo.claimThankYouDelivery(store.id, 'order-1')).toBe(false);
+    await expect(
+      pool.query(
+        "SELECT status FROM agent_delivery_attempts WHERE store_id = $1 AND agent_id = 'l1-thank-you' AND order_id = 'order-1'",
+        [store.id],
+      ),
+    ).resolves.toMatchObject({ rows: [{ status: 'sent' }] });
+  });
+
+  it('persists and transitions an idempotent store-scoped human handoff', async () => {
+    const repo = new PgRepo(pool);
+    const crypto = new FieldCrypto(KEY_A, KEY_B);
+    const store = await repo.upsertStore('human-handoff-seed-test');
+    expect(await repo.toggleStoreAgent(store.id, 'r5-human-handoff', false)).toBe(true);
+    await expect(
+      pool.query(
+        "SELECT manifest->>'id' AS id FROM agents WHERE id = 'r5-human-handoff' AND version = '1.0.0'",
+      ),
+    ).resolves.toMatchObject({ rows: [{ id: 'r5-human-handoff' }] });
+    expect(await repo.getStoreAgents(store.id)).toContainEqual(
+      expect.objectContaining({ id: 'r5-human-handoff', enabled: false }),
+    );
+    expect(await repo.toggleStoreAgent(store.id, 'r5-human-handoff', true)).toBe(true);
+
+    const customerPhone = '966500000099';
+    const conversation = await repo.getOrCreateConversation(
+      store.id,
+      crypto.encrypt(customerPhone),
+      crypto.hashPhone(customerPhone),
+    );
+    expect(await repo.getOrCreateConversation(
+      store.id,
+      crypto.encrypt(customerPhone),
+      crypto.hashPhone(customerPhone),
+    )).toMatchObject({ id: conversation.id });
+    const sourceMessageId = `wamid-${Date.now()}-handoff`;
+    const messageInput = {
+      storeId: store.id,
+      conversationId: conversation.id,
+      providerMessageId: sourceMessageId,
+      idempotencyKey: `meta:${sourceMessageId}`,
+      direction: 'inbound' as const,
+      sender: 'customer' as const,
+      type: 'text' as const,
+      bodyEnc: crypto.encrypt('Please connect me to a human'),
+      status: 'received' as const,
+    };
+    const messageId = await repo.recordConversationMessage(messageInput);
+    expect(messageId).not.toBeNull();
+    expect(await repo.recordConversationMessage(messageInput)).toBeNull();
+
+    const handoffInput = {
+      storeId: store.id,
+      conversationId: conversation.id,
+      sourceMessageId,
+      reasonEnc: crypto.encrypt('Please connect me to a human'),
+    };
+    const [created, repeated] = await Promise.all([
+      repo.createHandoff(handoffInput),
+      repo.createHandoff(handoffInput),
+    ]);
+    expect([created.created, repeated.created].filter(Boolean)).toHaveLength(1);
+    const handoffId = created.handoff.id;
+    expect(await repo.getOpenHandoff(store.id, conversation.id)).toMatchObject({
+      id: handoffId,
+      status: 'pending',
+    });
+
+    const staffPhoneEnc = crypto.encrypt('966500000002');
+    await repo.setHandoffStaffPhoneEnc(store.id, staffPhoneEnc);
+    expect(await repo.getHandoffStaffPhoneEnc(store.id)).toBe(staffPhoneEnc);
+    expect((await Promise.all([
+      repo.claimHandoffNotification(handoffId),
+      repo.claimHandoffNotification(handoffId),
+    ])).filter(Boolean)).toHaveLength(1);
+    await repo.finishHandoffNotification(handoffId, 'skipped');
+
+    expect(await repo.claimHandoff(store.id, handoffId, 'merchant@demo.com')).toBe(true);
+    expect(await repo.claimHandoff(store.id, handoffId, 'other@demo.com')).toBe(false);
+    const detail = await repo.getHandoff(store.id, handoffId);
+    expect(detail?.messages).toHaveLength(1);
+    expect(crypto.decrypt(detail!.messages[0]!.bodyEnc)).toBe('Please connect me to a human');
+    expect(await repo.resolveHandoff(store.id, handoffId, 'merchant@demo.com')).toBe(true);
+    expect(await repo.getOpenHandoff(store.id, conversation.id)).toBeNull();
+  });
+
+  it('runs the handoff path from webhook to resolve against Postgres', async () => {
+    const cfg = testConfig();
+    const repo = new PgRepo(pool, silentLog());
+    let n = 0;
+    const ff = fakeFetch([{ match: (u) => u.includes('/messages'), reply: () => json({ messages: [{ id: `wamid.pg-out-${++n}` }] }) }]);
+    const queue = new InlineQueue();
+    const svc = buildServices(cfg, repo, silentLog(), queue, { fetchFn: ff.fn, sleep: async () => {} });
+    queue.setHandler(svc.handler);
+    const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa);
+    const store = await repo.upsertStore(DEMO);
+    const headers = { authorization: 'Bearer demo-token' };
+    const post = (path: string, payload: object = {}) =>
+      app.inject({ method: 'POST', url: `/app-api/v1/handoffs${path}`, headers, payload });
+    const inbound = (id: string, text: string) => {
+      const raw = JSON.stringify({ entry: [{ changes: [{ value: { messages: [{ id, from: PHONE, type: 'text', text: { body: text } }] } }] }] });
+      return app.inject({ method: 'POST', url: '/webhooks/meta', payload: raw, headers: { 'content-type': 'application/json', 'x-hub-signature-256': metaSig(raw) } });
+    };
+    expect(await repo.toggleStoreAgent(store.id, 'r5-human-handoff', true)).toBe(true);
+
+    await inbound('wamid.pg-1', 'I need a human');
+    await inbound('wamid.pg-1', 'I need a human'); // re-delivery
+    expect(n).toBe(1); // acknowledgement only
+    const [handoff, ...rest] = await repo.listHandoffs(store.id);
+    expect(rest).toHaveLength(0);
+    const id = handoff!.id;
+
+    await inbound('wamid.pg-2', 'anyone there?');
+    expect(n).toBe(1); // bot stays silent
+    expect((await post(`/${id}/claim`)).statusCode).toBe(200);
+    const reply = { clientMessageId: 'pg-reply-0001', text: 'Hello from staff' };
+    expect((await post(`/${id}/replies`, reply)).statusCode).toBe(200);
+    expect((await post(`/${id}/replies`, reply)).json()).toMatchObject({ duplicate: true });
+    expect(n).toBe(2);
+    expect((await repo.getHandoff(store.id, id))!.messages.map((m) => m.sender)).toEqual(['customer', 'system', 'customer', 'staff']);
+    expect((await post(`/${id}/resolve`)).statusCode).toBe(200);
+    await inbound('wamid.pg-3', 'hello again');
+    expect(n).toBe(3); // automation resumed
+    await app.close();
   });
 
   it('refreshes the Salla token once across two "processes" (advisory lock)', async () => {
@@ -56,7 +232,9 @@ describe.skipIf(!url)('Postgres integration', () => {
   it('delivers a job through pg-boss to the worker handler', async () => {
     const q = await PgBossQueue.start(url!);
     const got: number[] = [];
-    await q.work(async (_n, d) => { got.push(d.eventId); });
+    await q.work(async (_n, d) => {
+      if ('eventId' in d) got.push(d.eventId);
+    });
     await q.send('salla.event', { eventId: 4242 });
     for (let i = 0; i < 50 && got.length === 0; i++) await new Promise((r) => setTimeout(r, 200));
     await q.stop();

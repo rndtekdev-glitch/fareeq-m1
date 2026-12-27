@@ -48,6 +48,13 @@ export interface WhatsAppAudioMessage {
   audioId: string;
 }
 
+/** Parsed inbound WhatsApp text message metadata. */
+export interface WhatsAppTextMessage {
+  messageId: string;
+  from: string;
+  text: string;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -383,6 +390,38 @@ export function readAudioMessages(body: unknown): WhatsAppAudioMessage[] {
             messageId: msg.id,
             from: String(msg.from).replace(/\D/g, ''),
             audioId: msg.audio.id,
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** Extracts inbound text messages and normalizes sender numbers to digits only. */
+export function readTextMessages(body: unknown): WhatsAppTextMessage[] {
+  if (!isRecord(body) || !Array.isArray(body.entry)) {
+    return [];
+  }
+
+  const out: WhatsAppTextMessage[] = [];
+  for (const entry of body.entry) {
+    if (!isRecord(entry) || !Array.isArray(entry.changes)) continue;
+    for (const change of entry.changes) {
+      if (!isRecord(change) || !isRecord(change.value) || !Array.isArray(change.value.messages)) continue;
+      for (const message of change.value.messages) {
+        if (
+          isRecord(message) &&
+          message.type === 'text' &&
+          typeof message.id === 'string' &&
+          (typeof message.from === 'string' || typeof message.from === 'number') &&
+          isRecord(message.text) &&
+          typeof message.text.body === 'string'
+        ) {
+          out.push({
+            messageId: message.id,
+            from: String(message.from).replace(/\D/g, ''),
+            text: message.text.body,
           });
         }
       }

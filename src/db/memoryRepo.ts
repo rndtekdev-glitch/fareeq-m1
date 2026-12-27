@@ -4,6 +4,13 @@ import type {
   AuditEntry,
   CodFlowRow,
   CodFlowTransitionExtra,
+  ConversationMessageRow,
+  ConversationRow,
+  HandoffDetailRow,
+  HandoffNotificationStatus,
+  HandoffSummaryRow,
+  NewConversationMessage,
+  NewHandoff,
   NewActionRequest,
   NewCodFlow,
   NewWebhookEvent,
@@ -17,6 +24,9 @@ import type {
   WebhookEventRow,
   WebhookEventStatus,
 } from './types.js';
+import { codManifest } from '../cod/manifest.js';
+import { HUMAN_HANDOFF_AGENT_ID } from '../agents/handoff.js';
+import { THANK_YOU_AGENT_ID } from '../agents/templates.js';
 
 interface MemoryEventRecord extends WebhookEventRow {
   key: string;
@@ -29,14 +39,14 @@ interface MemoryApprovalRecord extends PendingApproval {
 
 const DEFAULT_AGENTS: ReadonlyArray<Omit<StoreAgent, 'enabled'>> = [
   {
-    id: 'r1-cod-confirmation',
+    id: codManifest.id,
     name: 'COD Confirmation Agent',
     description: 'Confirms Cash on Delivery orders via WhatsApp',
   },
   {
-    id: 'l1-thank-you',
+    id: THANK_YOU_AGENT_ID,
     name: 'Post-Delivery Thank You',
-    description: 'Sends a WhatsApp thank you message when an order is delivered.',
+    description: 'Sends a post-delivery thank-you and includes a review request only when a store link is configured.',
   },
   {
     id: 'l1-low-stock',
@@ -49,7 +59,7 @@ const DEFAULT_AGENTS: ReadonlyArray<Omit<StoreAgent, 'enabled'>> = [
     description: 'Understands Arabic voice notes and provides AI responses.',
   },
   {
-    id: 'r5-human-handoff',
+    id: HUMAN_HANDOFF_AGENT_ID,
     name: 'Human Handoff Agent',
     description: 'Routes complex customer requests to your human staff.',
   },
@@ -68,12 +78,21 @@ export class MemoryRepo implements Repo {
   readonly flows = new Map<number, CodFlowRow & { deleteAfter: Date | null }>();
   readonly audits: AuditEntry[] = [];
   readonly agentOverrides = new Map<string, boolean>();
+  readonly thankYouReviewLinks = new Map<number, string>();
+  readonly thankYouDeliveries = new Map<string, 'claimed' | 'sent' | 'failed'>();
+  readonly conversations = new Map<number, ConversationRow>();
+  readonly conversationMessages = new Map<number, ConversationMessageRow>();
+  readonly handoffs = new Map<number, HandoffSummaryRow>();
+  readonly handoffStaffPhones = new Map<number, string>();
   readonly approvals = new Map<string, MemoryApprovalRecord>();
   readonly staffCallItems: StaffCallListItem[] = [];
 
   private storeSeq = 1;
   private eventSeq = 1;
   private flowSeq = 1;
+  private conversationSeq = 1;
+  private messageSeq = 1;
+  private handoffSeq = 1;
   private readonly mutex = new KeyedMutex();
 
   /** @inheritdoc */
@@ -241,7 +260,7 @@ export class MemoryRepo implements Repo {
       const override = this.agentOverrides.get(`${storeId}:${agent.id}`);
       return {
         ...agent,
-        enabled: override ?? agent.id === 'r1-cod-confirmation',
+        enabled: override ?? (agent.id === codManifest.id || agent.id === THANK_YOU_AGENT_ID),
       };
     });
   }
@@ -254,6 +273,252 @@ export class MemoryRepo implements Repo {
   ): Promise<boolean> {
     this.agentOverrides.set(`${storeId}:${agentId}`, enabled);
     return true;
+  }
+
+  /** @inheritdoc */
+  async getThankYouReviewLink(storeId: number): Promise<string | null> {
+    return this.thankYouReviewLinks.get(storeId) ?? null;
+  }
+
+  /** @inheritdoc */
+  async setThankYouReviewLink(storeId: number, reviewLink: string | null): Promise<void> {
+    if (reviewLink === null) {
+      this.thankYouReviewLinks.delete(storeId);
+      return;
+    }
+    this.thankYouReviewLinks.set(storeId, reviewLink);
+  }
+
+  /** @inheritdoc */
+  async claimThankYouDelivery(storeId: number, orderId: string): Promise<boolean> {
+    const key = `${storeId}:${THANK_YOU_AGENT_ID}:${orderId}`;
+    if (this.thankYouDeliveries.has(key)) return false;
+    this.thankYouDeliveries.set(key, 'claimed');
+    return true;
+  }
+
+  /** @inheritdoc */
+  async finishThankYouDelivery(
+    storeId: number,
+    orderId: string,
+    status: 'sent' | 'failed',
+  ): Promise<void> {
+    const key = `${storeId}:${THANK_YOU_AGENT_ID}:${orderId}`;
+    if (!this.thankYouDeliveries.has(key)) {
+      throw new Error('Thank-you delivery was not claimed');
+    }
+    this.thankYouDeliveries.set(key, status);
+  }
+
+  /** @inheritdoc */
+  async getOrCreateConversation(
+    storeId: number,
+    customerPhoneEnc: string,
+    customerPhoneHash: string,
+  ): Promise<ConversationRow> {
+    const existing = Array.from(this.conversations.values()).find(
+      (item) => item.storeId === storeId && item.customerPhoneHash === customerPhoneHash,
+    );
+    if (existing) {
+      existing.customerPhoneEnc = customerPhoneEnc;
+      existing.updatedAt = new Date();
+      return { ...existing };
+    }
+    const now = new Date();
+    const conversation: ConversationRow = {
+      id: this.conversationSeq++,
+      storeId,
+      customerPhoneEnc,
+      customerPhoneHash,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.conversations.set(conversation.id, conversation);
+    return { ...conversation };
+  }
+
+  /** @inheritdoc */
+  async recordConversationMessage(message: NewConversationMessage): Promise<number | null> {
+    const duplicate = Array.from(this.conversationMessages.values()).some(
+      (item) =>
+        item.storeId === message.storeId &&
+        (item.idempotencyKey === message.idempotencyKey ||
+          (message.providerMessageId !== null && item.providerMessageId === message.providerMessageId)),
+    );
+    if (duplicate) return null;
+    const id = this.messageSeq++;
+    this.conversationMessages.set(id, { ...message, id, createdAt: new Date() });
+    const conversation = this.conversations.get(message.conversationId);
+    if (conversation) {
+      conversation.updatedAt = new Date();
+      for (const handoff of this.handoffs.values()) {
+        if (handoff.conversationId === conversation.id && handoff.status !== 'resolved') {
+          handoff.updatedAt = conversation.updatedAt;
+        }
+      }
+    }
+    return id;
+  }
+
+  /** @inheritdoc */
+  async getConversationMessageByIdempotencyKey(
+    storeId: number,
+    idempotencyKey: string,
+  ): Promise<ConversationMessageRow | null> {
+    const message = Array.from(this.conversationMessages.values()).find(
+      (item) => item.storeId === storeId && item.idempotencyKey === idempotencyKey,
+    );
+    return message ? { ...message } : null;
+  }
+
+  /** @inheritdoc */
+  async updateConversationMessageBody(
+    storeId: number,
+    providerMessageId: string,
+    bodyEnc: string,
+  ): Promise<void> {
+    const message = Array.from(this.conversationMessages.values()).find(
+      (item) => item.storeId === storeId && item.providerMessageId === providerMessageId,
+    );
+    if (!message) throw new Error('Conversation message was not found');
+    message.bodyEnc = bodyEnc;
+  }
+
+  /** @inheritdoc */
+  async finishConversationMessage(
+    messageId: number,
+    status: 'sent' | 'failed',
+    providerMessageId?: string | null,
+  ): Promise<void> {
+    const message = this.conversationMessages.get(messageId);
+    if (!message) throw new Error('Conversation message was not reserved');
+    message.status = status;
+    if (providerMessageId !== undefined) message.providerMessageId = providerMessageId;
+  }
+
+  /** @inheritdoc */
+  async getOpenHandoff(storeId: number, conversationId: number): Promise<HandoffSummaryRow | null> {
+    const handoff = Array.from(this.handoffs.values()).find(
+      (item) =>
+        item.storeId === storeId &&
+        item.conversationId === conversationId &&
+        item.status !== 'resolved',
+    );
+    return handoff ? { ...handoff } : null;
+  }
+
+  /** @inheritdoc */
+  async createHandoff(
+    input: NewHandoff,
+  ): Promise<{ handoff: HandoffSummaryRow; created: boolean }> {
+    const sourceDuplicate = Array.from(this.handoffs.values()).find(
+      (item) => item.storeId === input.storeId && item.sourceMessageId === input.sourceMessageId,
+    );
+    if (sourceDuplicate) return { handoff: { ...sourceDuplicate }, created: false };
+    const open = await this.getOpenHandoff(input.storeId, input.conversationId);
+    if (open) return { handoff: open, created: false };
+
+    const conversation = this.conversations.get(input.conversationId);
+    if (!conversation || conversation.storeId !== input.storeId) {
+      throw new Error('Conversation not found for store');
+    }
+    const now = new Date();
+    const handoff: HandoffSummaryRow = {
+      id: this.handoffSeq++,
+      storeId: input.storeId,
+      conversationId: input.conversationId,
+      customerPhoneEnc: conversation.customerPhoneEnc,
+      customerPhoneHash: conversation.customerPhoneHash,
+      reasonEnc: input.reasonEnc,
+      sourceMessageId: input.sourceMessageId,
+      status: 'pending',
+      claimedBy: null,
+      claimedAt: null,
+      notificationStatus: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.handoffs.set(handoff.id, handoff);
+    return { handoff: { ...handoff }, created: true };
+  }
+
+  /** @inheritdoc */
+  async listHandoffs(storeId: number): Promise<HandoffSummaryRow[]> {
+    return Array.from(this.handoffs.values())
+      .filter((item) => item.storeId === storeId)
+      .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())
+      .map((item) => ({ ...item }));
+  }
+
+  /** @inheritdoc */
+  async getHandoff(storeId: number, handoffId: number): Promise<HandoffDetailRow | null> {
+    const handoff = this.handoffs.get(handoffId);
+    if (!handoff || handoff.storeId !== storeId) return null;
+    const messages = Array.from(this.conversationMessages.values())
+      .filter((item) => item.storeId === storeId && item.conversationId === handoff.conversationId)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id - b.id)
+      .map((item) => ({ ...item }));
+    return { ...handoff, messages };
+  }
+
+  /** @inheritdoc */
+  async claimHandoff(storeId: number, handoffId: number, claimedBy: string): Promise<boolean> {
+    const handoff = this.handoffs.get(handoffId);
+    if (!handoff || handoff.storeId !== storeId || handoff.status !== 'pending') return false;
+    handoff.status = 'assigned';
+    handoff.claimedBy = claimedBy;
+    handoff.claimedAt = new Date();
+    handoff.updatedAt = new Date();
+    return true;
+  }
+
+  /** @inheritdoc */
+  async resolveHandoff(storeId: number, handoffId: number, resolvedBy: string): Promise<boolean> {
+    const handoff = this.handoffs.get(handoffId);
+    if (
+      !handoff ||
+      handoff.storeId !== storeId ||
+      handoff.status !== 'assigned' ||
+      handoff.claimedBy !== resolvedBy
+    ) return false;
+    handoff.status = 'resolved';
+    handoff.updatedAt = new Date();
+    return true;
+  }
+
+  /** @inheritdoc */
+  async claimHandoffNotification(handoffId: number): Promise<boolean> {
+    const handoff = this.handoffs.get(handoffId);
+    if (!handoff || handoff.notificationStatus !== 'pending') return false;
+    handoff.notificationStatus = 'claimed';
+    return true;
+  }
+
+  /** @inheritdoc */
+  async finishHandoffNotification(
+    handoffId: number,
+    status: Exclude<HandoffNotificationStatus, 'pending' | 'claimed'>,
+  ): Promise<void> {
+    const handoff = this.handoffs.get(handoffId);
+    if (!handoff || handoff.notificationStatus !== 'claimed') {
+      throw new Error('Handoff notification was not claimed');
+    }
+    handoff.notificationStatus = status;
+    handoff.updatedAt = new Date();
+  }
+
+  /** @inheritdoc */
+  async getHandoffStaffPhoneEnc(storeId: number): Promise<string | null> {
+    return this.handoffStaffPhones.get(storeId) ?? null;
+  }
+
+  /** @inheritdoc */
+  async setHandoffStaffPhoneEnc(storeId: number, phoneEnc: string | null): Promise<void> {
+    if (phoneEnc === null) {
+      this.handoffStaffPhones.delete(storeId);
+      return;
+    }
+    this.handoffStaffPhones.set(storeId, phoneEnc);
   }
 
   /** @inheritdoc */

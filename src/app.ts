@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { readFile } from 'node:fs/promises';
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -30,6 +31,7 @@ export function buildServices(
   cfg: Config,
   repo: Repo,
   log: Logger,
+  queue: Queue,
   http: HttpOptions = {},
 ): AppServices {
   const crypto = new FieldCrypto(cfg.FIELD_ENCRYPTION_KEY, cfg.PHONE_HASH_KEY);
@@ -71,6 +73,7 @@ export function buildServices(
     cod,
     tokens,
     wa,
+    queue,
     log,
     demoStoreId: cfg.DEMO_STORE_ID,
   });
@@ -84,6 +87,7 @@ export async function buildApp(
   queue: Queue,
   log: Logger,
   crypto: FieldCrypto,
+  wa: WhatsAppClient,
 ): Promise<FastifyInstance> {
   const app = Fastify({
     logger: false,
@@ -116,16 +120,52 @@ export async function buildApp(
     // App API routes
     await app.register(
       async (scope): Promise<void> => {
-        await appApiRoutes(scope, repo, log);
+        await appApiRoutes(scope, repo, cfg.DEMO_STORE_ID, log, crypto, wa);
       },
       { prefix: '/app-api/v1' },
     );
 
-    // Static Merchant UI assets
+    const publicRoot = path.join(process.cwd(), 'public');
+    app.get('/', async (_request, reply) => {
+      const index = await readFile(path.join(publicRoot, 'index.html'), 'utf8');
+      const scriptTag = '<script type="module" src="/ui/agent-toggles.js"></script>';
+      if (!index.includes('</body>')) {
+        throw new Error('Dashboard index is missing its closing body tag');
+      }
+      const inboxLink =
+        '<a href="/inbox" style="position:fixed;right:1rem;bottom:1rem;z-index:1001;padding:.75rem 1rem;border-radius:.5rem;background:#173b78;color:#fff;text-decoration:none">Human Handoff Inbox</a>';
+      return reply
+        .type('text/html; charset=utf-8')
+        .send(index.replace('</body>', `${inboxLink}${scriptTag}</body>`));
+    });
+
+    app.get('/ui/agent-toggles.js', async (_request, reply) => {
+      const script = await readFile(
+        path.join(process.cwd(), 'dist', 'ui', 'agent-toggles.js'),
+        'utf8',
+      );
+      return reply.type('application/javascript; charset=utf-8').send(script);
+    });
+
+    app.get('/inbox', async (_request, reply) => {
+      const html = await readFile(path.join(process.cwd(), 'src', 'ui', 'handoff-inbox.html'), 'utf8');
+      return reply.type('text/html; charset=utf-8').send(html);
+    });
+
+    app.get('/ui/handoff-inbox.js', async (_request, reply) => {
+      const script = await readFile(
+        path.join(process.cwd(), 'dist', 'ui', 'handoff-inbox.js'),
+        'utf8',
+      );
+      return reply.type('application/javascript; charset=utf-8').send(script);
+    });
+
+    // Static Merchant UI assets. The dashboard index is served above so the maintained
+    // agent-control module can be loaded without modifying generated Next.js output.
     await app.register(fastifyStatic, {
-      root: path.join(process.cwd(), 'public'),
+      root: publicRoot,
       prefix: '/',
-      index: ['index.html'],
+      index: false,
     });
 
     return app;

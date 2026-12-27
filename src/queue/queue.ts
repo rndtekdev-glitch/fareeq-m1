@@ -2,12 +2,10 @@ import { PgBoss } from 'pg-boss';
 import { createLogger, type Logger } from '../logger.js';
 
 /** Supported background job queue names. */
-export type JobName = 'salla.event' | 'meta.event';
+export type JobName = 'salla.event' | 'meta.event' | 'handoff.notify';
 
-/** Minimal job payload stored in the queue (encrypted payloads stay in `webhook_events`). */
-export interface JobData {
-  eventId: number;
-}
+/** Minimal job payloads. Encrypted event payloads remain in Postgres. */
+export type JobData = { eventId: number } | { handoffId: number; storeId: number };
 
 /** Async worker callback invoked when a queued job is dequeued. */
 export type JobHandler = (name: JobName, data: JobData) => Promise<void>;
@@ -38,7 +36,7 @@ export class InlineQueue implements Queue {
 }
 
 /** Canonical list of queues provisioned on worker/API startup. */
-export const JOB_NAMES: readonly JobName[] = ['salla.event', 'meta.event'];
+export const JOB_NAMES: readonly JobName[] = ['salla.event', 'meta.event', 'handoff.notify'];
 
 /**
  * PostgreSQL-backed durable job queue powered by `pg-boss` with exponential backoff retries.
@@ -89,7 +87,9 @@ export class PgBossQueue implements Queue {
       this.log.error(
         {
           queue: name,
-          eventId: data.eventId,
+          ...( 'eventId' in data
+            ? { eventId: data.eventId }
+            : { handoffId: data.handoffId, storeId: data.storeId }),
           errorName: err instanceof Error ? err.name : 'UnknownError',
         },
         'failed to enqueue job',

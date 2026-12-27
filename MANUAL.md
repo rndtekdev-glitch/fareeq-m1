@@ -27,6 +27,7 @@ Local URLs:
 - Salla webhook: `POST /webhook/salla` or `POST /webhooks/salla`
 - Meta webhook: `GET/POST /webhook/meta` or `GET/POST /webhooks/meta`
 - Dashboard API: `GET /app-api/v1/dashboard` (requires `Authorization: Bearer <token>`)
+- Human handoff inbox: `http://localhost:3000/inbox`
 
 Live API (current Railway domain):
 
@@ -99,11 +100,12 @@ Useful npm scripts:
 | Command | What it does |
 |---|---|
 | `npm install` | Install dependencies |
+| `npm run dev` | Start local PostgreSQL, apply migrations to localhost, and run the API, worker, and dashboard |
 | `npm run db:up` | Start local Postgres on port 5432 |
 | `npm run migrate` | Apply SQL files in `migrations/` |
 | `npm run dev:api` | Start the API with live reload |
 | `npm run dev:worker` | Start the worker with live reload |
-| `npm run build` | Compile TypeScript to `dist/` |
+| `npm run build` | Compile API and maintained dashboard modules to `dist/` |
 | `npm start` | Start the compiled API (`node dist/api.js`) |
 | `npm run start:worker` | Start the compiled worker |
 | `npm test` | Run unit tests |
@@ -296,54 +298,31 @@ Keep the local database URL in `.env`. Do not point your laptop at Railway Postg
 
 `.env` is git-ignored. Railway does not read this file.
 
-### 5.2 Start PostgreSQL
+### 5.2 Start the local stack
 
-Start Docker Desktop first, then:
+Start Docker Desktop, then run the complete local stack from the repository root:
 
-```bash
-npm run db:up
-docker compose ps
+```powershell
+npm run dev
 ```
 
-The `db` service should be running on `5432`.
+The script starts the local Postgres container, applies pending migrations, and runs the API and worker with live reload. It refuses to run migrations unless `DATABASE_URL` points to localhost. The dashboard is served by the API at `http://localhost:3000` (or the configured `PORT`).
+It builds the API, maintained agent-toggle module, and handoff inbox script first; the generated Next.js dashboard files are not edited.
+The standalone handoff inbox is maintained in `src/ui/` and served by Fastify; it does not modify `public/_next`.
 
-If Compose fails with `network ... is ambiguous`, remove the unused duplicate network and start again:
+Human handoff endpoints (same demo-store Bearer gate as the dashboard):
 
-```bash
-docker network ls
-docker network rm <duplicate-network-id>
-npm run db:up
-```
+- `GET /app-api/v1/handoffs` and `GET /app-api/v1/handoffs/:id`
+- `POST /app-api/v1/handoffs/:id/claim`
+- `POST /app-api/v1/handoffs/:id/replies` with `clientMessageId` and `text`
+- `POST /app-api/v1/handoffs/:id/resolve` to explicitly resume automation
+- `GET/PUT /app-api/v1/agents/r5-human-handoff/settings` to read or set the optional staff WhatsApp recipient
 
-### 5.3 Migrate
+The current demo API attributes staff actions to `merchant@demo.com`; it is not production staff authentication. Staff notifications use the existing WhatsApp integration and are sent only to a configured, allowlisted number. Migration `006_human_handoff.sql` creates the persisted conversation and handoff schema.
 
-```bash
-npm run migrate
-```
+Press Ctrl+C to stop the API and worker. The Postgres container remains running.
 
-You should see migrations `001`, `002`, and `003` applied, or a message that the database is already up to date.
-
-### 5.4 Start the API and worker
-
-Terminal 1:
-
-```bash
-npm run dev:api
-```
-
-Expected log: `api listening (demo store only)`.
-
-Terminal 2:
-
-```bash
-npm run dev:worker
-```
-
-Expected log: `worker started (demo store only)`.
-
-The worker must stay running. The API can accept a webhook, but the worker sends WhatsApp messages and writes Salla tags.
-
-### 5.5 Sanity check
+### 5.3 Sanity check
 
 ```bash
 curl http://localhost:3000/health
@@ -361,7 +340,7 @@ curl -H "Authorization: Bearer local-check" http://localhost:3000/app-api/v1/das
 
 Open `http://localhost:3000` in a browser.
 
-### 5.6 Public tunnel for Salla and Meta webhooks
+### 5.4 Public tunnel for Salla and Meta webhooks
 
 Salla and Meta cannot call `localhost`. Start a Cloudflare quick tunnel:
 
@@ -382,7 +361,7 @@ Check the public health endpoint:
 curl https://<random>.trycloudflare.com/health
 ```
 
-### 5.7 Tests
+### 5.5 Tests
 
 ```bash
 npm test
@@ -396,13 +375,14 @@ docker compose up -d db_test
 
 Then point `TEST_DATABASE_URL` at `localhost:5433`.
 
-### 5.8 Local demo flow
+### 5.6 Local demo flow
 
 1. Confirm the API, worker, Postgres, and tunnel are running.
 2. Confirm Salla and Meta webhook URLs use the current tunnel.
 3. Place a cash-on-delivery order on the demo store, using an allowlisted test phone.
 4. The shopper should receive a WhatsApp confirm/cancel message.
 5. After the tap, the Salla order should receive `COD-confirmed` or `COD-cancel-requested`.
+6. To test the post-delivery agent, enable it in the dashboard and optionally save the store's HTTPS review link. An order whose status becomes delivered (not completed) sends the existing thank-you; it includes a review request only when that link is configured. Repeated events for the same order are suppressed.
 
 ---
 

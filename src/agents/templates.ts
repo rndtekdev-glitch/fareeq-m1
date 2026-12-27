@@ -16,17 +16,21 @@ export interface AgentTemplate {
   defaultSettings: Record<string, string>;
 }
 
+export const THANK_YOU_AGENT_ID = 'l1-thank-you';
+export const THANK_YOU_AGENT_VERSION = '1.0.0';
+export const THANK_YOU_MESSAGE = 'شكراً لطلبك من متجرنا! نتمنى أن تعجبك مشترياتك.';
+
 /** Pre-configured L1 notification templates offered to merchants. */
 export const L1_TEMPLATES: readonly AgentTemplate[] = [
   {
-    id: 'l1-thank-you',
+    id: THANK_YOU_AGENT_ID,
     name: 'Post-Delivery Thank You',
-    description: 'Sends a WhatsApp thank you message when an order is delivered.',
-    version: '1.0.0',
+    description: 'Sends a post-delivery thank-you and includes a review request only when a store link is configured.',
+    version: THANK_YOU_AGENT_VERSION,
     kind: 'template',
     triggers: [{ event: 'salla.order.status.updated', filter: { status: 'delivered' } }],
     tools: ['whatsapp.text.send'],
-    defaultSettings: { message: 'شكراً لطلبك من متجرنا! نتمنى أن تعجبك مشترياتك.' },
+    defaultSettings: { message: THANK_YOU_MESSAGE, reviewLink: '' },
   },
   {
     id: 'l1-low-stock',

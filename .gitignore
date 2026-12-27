@@ -8,3 +8,9 @@ coverage/
 .pgdata/
 cloudflared.exe 
 .history/
+
+# Key/credential notes must never be committed
+*aapi*.txt
+*api-key*
+*.pem
+*.key

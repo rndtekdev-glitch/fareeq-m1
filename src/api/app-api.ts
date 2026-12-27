@@ -1,13 +1,16 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import type { Repo } from '../db/types.js';
-import { createLogger, fieldNames, type Logger } from '../logger.js';
-
-const DEMO_STORE_ID = 1588526893;
+import { codManifest } from '../cod/manifest.js';
+import { HUMAN_HANDOFF_AGENT_ID } from '../agents/handoff.js';
+import { THANK_YOU_AGENT_ID } from '../agents/templates.js';
+import type { HandoffSummaryRow, Repo } from '../db/types.js';
+import { normalizePhone, type FieldCrypto } from '../lib/crypto.js';
+import type { Logger } from '../logger.js';
+import type { WhatsAppClient } from '../whatsapp/client.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
-    /** Authenticated Salla internal store identifier resolved by the preHandler hook. */
+    /** Demo-store identifier resolved by the existing Bearer gate. */
     storeId: number;
   }
 }
@@ -20,9 +23,44 @@ const toggleAgentBodySchema = z.object({
   enabled: z.boolean(),
 });
 
+const reviewLinkBodySchema = z.object({
+  reviewLink: z.union([z.string().trim().max(2048).url(), z.literal(''), z.null()])
+    .transform((value) => value === '' ? null : value)
+    .refine((value) => value === null || new URL(value).protocol === 'https:', 'Review link must use HTTPS'),
+});
+
 const decideApprovalBodySchema = z.object({
   decision: z.enum(['approved', 'rejected']),
 });
+
+const handoffIdParamSchema = z.object({
+  id: z.coerce.number().int().positive(),
+});
+
+const staffReplyBodySchema = z.object({
+  clientMessageId: z.string().trim().min(8).max(128),
+  text: z.string().trim().min(1).max(4000),
+});
+
+const handoffSettingsBodySchema = z.object({
+  staffPhone: z.union([z.string().trim().max(40), z.literal(''), z.null()]),
+});
+
+const DEMO_CLAIM_IDENTITY = 'merchant@demo.com';
+
+function formatHandoffSummary(crypto: FieldCrypto, handoff: HandoffSummaryRow) {
+  return {
+    id: handoff.id,
+    status: handoff.status,
+    customerPhone: crypto.decrypt(handoff.customerPhoneEnc),
+    reason: crypto.decrypt(handoff.reasonEnc),
+    claimedBy: handoff.claimedBy,
+    claimedAt: handoff.claimedAt?.toISOString() ?? null,
+    notificationStatus: handoff.notificationStatus,
+    createdAt: handoff.createdAt.toISOString(),
+    updatedAt: handoff.updatedAt.toISOString(),
+  };
+}
 
 export interface AgentSummaryResponse {
   id: string;
@@ -71,7 +109,10 @@ function handleRouteError(err: unknown, reply: FastifyReply, log: Logger, route:
 export async function appApiRoutes(
   fastify: FastifyInstance,
   repo: Repo,
-  log: Logger = createLogger(),
+  demoStoreId: string,
+  log: Logger,
+  crypto: FieldCrypto,
+  wa: WhatsAppClient,
 ): Promise<void> {
   fastify.decorateRequest('storeId', 0);
 
@@ -84,7 +125,9 @@ export async function appApiRoutes(
         return reply.status(401).send({ error: 'Missing token' });
       }
       // Demo store binding for R1
-      request.storeId = DEMO_STORE_ID;
+      const store = await repo.getStoreByMerchant(demoStoreId);
+      if (!store) return reply.status(404).send({ error: 'Store not found' });
+      request.storeId = store.id;
     } catch (err: unknown) {
       log.error({ errorName: err instanceof Error ? err.name : 'UnknownError' }, 'app-api auth preHandler failed');
       return reply.status(500).send({ error: 'Internal server error' });
@@ -129,11 +172,191 @@ export async function appApiRoutes(
     try {
       const { id: agentId } = idParamSchema.parse(request.params);
       const body = toggleAgentBodySchema.parse(request.body);
+      if (agentId !== codManifest.id && agentId !== THANK_YOU_AGENT_ID && agentId !== HUMAN_HANDOFF_AGENT_ID) {
+        return reply.status(409).send({ error: 'This agent is not available yet' });
+      }
       const success = await repo.toggleStoreAgent(request.storeId, agentId, body.enabled);
       if (!success) return reply.status(400).send({ error: 'Failed to toggle agent' });
       return { success: true, agentId, enabled: body.enabled };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, 'PATCH /agents/:id', request.storeId);
+    }
+  });
+
+  fastify.get(`/agents/${THANK_YOU_AGENT_ID}/settings`, async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      return { reviewLink: await repo.getThankYouReviewLink(request.storeId) };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, `GET /agents/${THANK_YOU_AGENT_ID}/settings`, request.storeId);
+    }
+  });
+
+  fastify.put(`/agents/${THANK_YOU_AGENT_ID}/settings`, async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { reviewLink } = reviewLinkBodySchema.parse(request.body);
+      await repo.setThankYouReviewLink(request.storeId, reviewLink);
+      return { success: true, reviewLink };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, `PUT /agents/${THANK_YOU_AGENT_ID}/settings`, request.storeId);
+    }
+  });
+
+  fastify.get('/handoffs', async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const handoffs = await repo.listHandoffs(request.storeId);
+      return { handoffs: handoffs.map((handoff) => formatHandoffSummary(crypto, handoff)) };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, 'GET /handoffs', request.storeId);
+    }
+  });
+
+  fastify.get('/handoffs/:id', async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { id } = handoffIdParamSchema.parse(request.params);
+      const handoff = await repo.getHandoff(request.storeId, id);
+      if (!handoff) return reply.status(404).send({ error: 'Handoff not found' });
+      return {
+        handoff: formatHandoffSummary(crypto, handoff),
+        messages: handoff.messages.map((message) => ({
+          id: message.id,
+          direction: message.direction,
+          sender: message.sender,
+          type: message.type,
+          text: crypto.decrypt(message.bodyEnc),
+          status: message.status,
+          createdAt: message.createdAt.toISOString(),
+        })),
+      };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, 'GET /handoffs/:id', request.storeId);
+    }
+  });
+
+  fastify.post('/handoffs/:id/claim', async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { id } = handoffIdParamSchema.parse(request.params);
+      const claimed = await repo.claimHandoff(request.storeId, id, DEMO_CLAIM_IDENTITY);
+      if (!claimed) return reply.status(409).send({ error: 'Handoff is not available to claim' });
+      await repo.audit({
+        storeId: request.storeId,
+        actor: DEMO_CLAIM_IDENTITY,
+        action: 'handoff.claim',
+        target: String(id),
+        result: 'assigned',
+      });
+      return { success: true, claimedBy: DEMO_CLAIM_IDENTITY };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, 'POST /handoffs/:id/claim', request.storeId);
+    }
+  });
+
+  fastify.post('/handoffs/:id/replies', async (request: FastifyRequest, reply: FastifyReply) => {
+    let reservedMessageId: number | null = null;
+    let sendAttemptFailed = false;
+    try {
+      const { id } = handoffIdParamSchema.parse(request.params);
+      const body = staffReplyBodySchema.parse(request.body);
+      const handoff = await repo.getHandoff(request.storeId, id);
+      if (!handoff) return reply.status(404).send({ error: 'Handoff not found' });
+      if (handoff.status !== 'assigned' || handoff.claimedBy !== DEMO_CLAIM_IDENTITY) {
+        return reply.status(409).send({ error: 'Claim the handoff before replying' });
+      }
+
+      reservedMessageId = await repo.recordConversationMessage({
+        storeId: request.storeId,
+        conversationId: handoff.conversationId,
+        providerMessageId: null,
+        idempotencyKey: `staff:${id}:${body.clientMessageId}`,
+        direction: 'outbound',
+        sender: 'staff',
+        type: 'text',
+        bodyEnc: crypto.encrypt(body.text),
+        status: 'reserved',
+      });
+      if (reservedMessageId === null) {
+        const existing = await repo.getConversationMessageByIdempotencyKey(
+          request.storeId,
+          `staff:${id}:${body.clientMessageId}`,
+        );
+        if (existing?.status === 'sent') return { success: true, duplicate: true };
+        return reply.status(409).send({
+          error: 'A previous reply attempt has an unresolved delivery status; check the conversation before sending again',
+        });
+      }
+
+      let providerMessageId: string | null;
+      try {
+        providerMessageId = await wa.sendText(
+          crypto.decrypt(handoff.customerPhoneEnc),
+          body.text,
+        );
+      } catch (err: unknown) {
+        await repo.finishConversationMessage(reservedMessageId, 'failed');
+        sendAttemptFailed = true;
+        throw err;
+      }
+      // Outside the catch: a failed status write must not report a delivered reply as unsent.
+      // The row then stays "reserved", so retrying the same clientMessageId cannot send twice.
+      await repo.finishConversationMessage(reservedMessageId, 'sent', providerMessageId);
+      await repo.audit({
+        storeId: request.storeId,
+        actor: DEMO_CLAIM_IDENTITY,
+        action: 'handoff.reply',
+        target: String(id),
+        result: 'sent',
+      });
+      return { success: true };
+    } catch (err: unknown) {
+      if (sendAttemptFailed) {
+        log.error(
+          { route: 'POST /handoffs/:id/replies', storeId: request.storeId, errorName: err instanceof Error ? err.name : 'UnknownError' },
+          'handoff reply failed',
+        );
+        return reply.status(502).send({ error: 'Reply could not be sent to the customer' });
+      }
+      return handleRouteError(err, reply, log, 'POST /handoffs/:id/replies', request.storeId);
+    }
+  });
+
+  fastify.post('/handoffs/:id/resolve', async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { id } = handoffIdParamSchema.parse(request.params);
+      const resolved = await repo.resolveHandoff(request.storeId, id, DEMO_CLAIM_IDENTITY);
+      if (!resolved) return reply.status(409).send({ error: 'Handoff is already resolved or not found' });
+      await repo.audit({
+        storeId: request.storeId,
+        actor: DEMO_CLAIM_IDENTITY,
+        action: 'handoff.resolve',
+        target: String(id),
+        result: 'automation_resumed',
+      });
+      return { success: true, status: 'resolved' };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, 'POST /handoffs/:id/resolve', request.storeId);
+    }
+  });
+
+  fastify.get(`/agents/${HUMAN_HANDOFF_AGENT_ID}/settings`, async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const phoneEnc = await repo.getHandoffStaffPhoneEnc(request.storeId);
+      return { staffPhone: phoneEnc ? crypto.decrypt(phoneEnc) : null };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, `GET /agents/${HUMAN_HANDOFF_AGENT_ID}/settings`, request.storeId);
+    }
+  });
+
+  fastify.put(`/agents/${HUMAN_HANDOFF_AGENT_ID}/settings`, async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { staffPhone: rawPhone } = handoffSettingsBodySchema.parse(request.body);
+      const staffPhone = rawPhone ? normalizePhone(rawPhone) : null;
+      if (rawPhone && !staffPhone) return reply.status(400).send({ error: 'Invalid staff phone number' });
+      await repo.setHandoffStaffPhoneEnc(
+        request.storeId,
+        staffPhone ? crypto.encrypt(staffPhone) : null,
+      );
+      return { success: true, staffPhone };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, `PUT /agents/${HUMAN_HANDOFF_AGENT_ID}/settings`, request.storeId);
     }
   });
 

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Fareeq Human Handoff Inbox</title>
+    <style>
+      :root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #172033; background: #f6f7fb; }
+      body { max-width: 1160px; margin: 0 auto; padding: 24px; }
+      header, .toolbar, .conversation-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+      h1, h2, p { margin-top: 0; }
+      .panel { background: white; border: 1px solid #dce1eb; border-radius: 12px; padding: 18px; margin: 18px 0; }
+      .settings { display: grid; grid-template-columns: auto 1fr; gap: 18px; align-items: center; }
+      .settings form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
+      label { display: grid; gap: 4px; }
+      input, textarea, button { font: inherit; }
+      input, textarea { border: 1px solid #aab3c4; border-radius: 6px; padding: 8px; }
+      button { cursor: pointer; border: 1px solid #9aa5b8; border-radius: 6px; background: #fff; padding: 8px 12px; }
+      button:disabled { cursor: wait; opacity: .6; }
+      .layout { display: grid; grid-template-columns: minmax(260px, .8fr) minmax(380px, 1.6fr); gap: 18px; }
+      #handoff-list { display: grid; gap: 8px; }
+      .handoff-item { width: 100%; text-align: left; display: grid; gap: 3px; }
+      .handoff-item[aria-current="true"] { border-color: #3659a8; background: #eef3ff; }
+      .muted { color: #5d6678; font-size: .9rem; }
+      .status { font-weight: 600; text-transform: capitalize; }
+      #messages { display: grid; gap: 10px; min-height: 120px; max-height: 55vh; overflow: auto; margin: 16px 0; }
+      .message { max-width: 85%; padding: 10px 12px; border-radius: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .message.inbound { background: #f0f2f6; }
+      .message.outbound { background: #e8f3ed; justify-self: end; }
+      #reply-form { display: grid; gap: 8px; }
+      #reply-form textarea { min-height: 76px; resize: vertical; }
+      #status { min-height: 1.5em; }
+      [role="alert"] { color: #9d1c1c; }
+      @media (max-width: 720px) {
+        body { padding: 14px; }
+        .layout { grid-template-columns: 1fr; }
+        .settings { grid-template-columns: 1fr; }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Human Handoff Inbox</h1>
+        <p class="muted">Review customer conversations, reply as store staff, and explicitly return resolved conversations to automation.</p>
+      </div>
+      <a href="/">Back to dashboard</a>
+    </header>
+
+    <section class="panel settings" aria-label="Human handoff settings">
+      <div>
+        <strong>Human Handoff agent</strong>
+        <div id="agent-state" class="muted">Loading agent state…</div>
+        <button id="agent-toggle" type="button" aria-pressed="false" disabled>Loading…</button>
+        <div class="muted">Demo mode: staff actions are attributed to merchant@demo.com.</div>
+      </div>
+      <form id="staff-phone-form">
+        <label for="staff-phone">
+          Optional staff WhatsApp number
+          <input id="staff-phone" type="tel" autocomplete="tel" placeholder="+9665XXXXXXXX">
+        </label>
+        <button id="save-staff-phone" type="submit">Save notification number</button>
+        <span class="muted">Notifications use the existing WhatsApp channel. The inbox remains the primary handoff queue.</span>
+      </form>
+    </section>
+
+    <p id="status" role="status" aria-live="polite"></p>
+    <main class="layout">
+      <section class="panel" aria-labelledby="list-title">
+        <div class="toolbar">
+          <h2 id="list-title">Conversations</h2>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+        <div id="list-error" role="alert"></div>
+        <div id="handoff-list" aria-live="polite">Loading handoffs…</div>
+      </section>
+
+      <section class="panel" aria-labelledby="conversation-title">
+        <div class="conversation-heading">
+          <div>
+            <h2 id="conversation-title">Select a conversation</h2>
+            <div id="conversation-meta" class="muted"></div>
+          </div>
+          <div id="conversation-actions"></div>
+        </div>
+        <div id="detail-error" role="alert"></div>
+        <div id="messages">Select a handoff to view its conversation.</div>
+        <form id="reply-form" hidden>
+          <label for="reply-text">Reply to customer</label>
+          <textarea id="reply-text" maxlength="4000" required></textarea>
+          <button id="send-reply" type="submit">Send reply</button>
+        </form>
+      </section>
+    </main>
+    <script type="module" src="/ui/handoff-inbox.js"></script>
+  </body>
+</html>

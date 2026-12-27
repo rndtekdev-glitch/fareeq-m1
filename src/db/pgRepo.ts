@@ -2,10 +2,19 @@ import pg from 'pg';
 import type { CodState } from '../cod/stateMachine.js';
 import { KeyedMutex } from '../lib/mutex.js';
 import { createLogger, type Logger } from '../logger.js';
+import { HUMAN_HANDOFF_AGENT_ID, HUMAN_HANDOFF_AGENT_VERSION } from '../agents/handoff.js';
+import { THANK_YOU_AGENT_ID, THANK_YOU_AGENT_VERSION } from '../agents/templates.js';
 import type {
   AuditEntry,
   CodFlowRow,
   CodFlowTransitionExtra,
+  ConversationMessageRow,
+  ConversationRow,
+  HandoffDetailRow,
+  HandoffNotificationStatus,
+  HandoffSummaryRow,
+  NewConversationMessage,
+  NewHandoff,
   NewCodFlow,
   NewWebhookEvent,
   PendingApproval,
@@ -19,6 +28,7 @@ import type {
   WebhookEventStatus,
   NewActionRequest,
 } from './types.js';
+import { codManifest } from '../cod/manifest.js';
 
 type QueryExecutor = Pick<pg.PoolClient, 'query'>;
 
@@ -71,15 +81,58 @@ interface PgStoreAgentRow {
   enabled: boolean;
 }
 
+interface PgConversationRow {
+  id: string | number;
+  store_id: string | number;
+  customer_phone_enc: string;
+  customer_phone_hash: string;
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface PgConversationMessageRow {
+  id: string | number;
+  store_id: string | number;
+  conversation_id: string | number;
+  provider_message_id: string | null;
+  idempotency_key: string;
+  direction: ConversationMessageRow['direction'];
+  sender: ConversationMessageRow['sender'];
+  message_type: ConversationMessageRow['type'];
+  body_enc: string;
+  status: ConversationMessageRow['status'];
+  created_at: Date;
+}
+
+interface PgHandoffRow {
+  id: string | number;
+  store_id: string | number;
+  conversation_id: string | number;
+  customer_phone_enc: string;
+  customer_phone_hash: string;
+  reason_enc: string;
+  source_message_id: string;
+  status: HandoffSummaryRow['status'];
+  claimed_by: string | null;
+  claimed_at: Date | null;
+  notification_status: HandoffNotificationStatus;
+  created_at: Date;
+  updated_at: Date;
+}
+
 const FLOW_COLUMNS = `id, store_id, salla_order_id, order_ref, total_amount, currency, state,
   phone_enc, phone_hash, first_name_enc, wa_message_id`;
 
+const HANDOFF_COLUMNS = `h.id, h.store_id, h.conversation_id, c.customer_phone_enc,
+  c.customer_phone_hash, h.reason_enc, h.source_message_id, h.status, h.claimed_by,
+  h.claimed_at, h.notification_status, h.created_at, h.updated_at`;
+
 const DEFAULT_AGENTS: ReadonlyArray<Omit<StoreAgent, 'enabled'>> = [
-  { id: 'r1-cod-confirmation', name: 'COD Confirmation Agent', description: 'Confirms Cash on Delivery orders via WhatsApp' },
-  { id: 'l1-thank-you', name: 'Post-Delivery Thank You', description: 'Sends a WhatsApp thank you message when an order is delivered.' },
+  { id: codManifest.id, name: 'COD Confirmation Agent', description: 'Confirms Cash on Delivery orders via WhatsApp' },
+  { id: THANK_YOU_AGENT_ID, name: 'Post-Delivery Thank You', description: 'Sends a post-delivery thank-you and includes a review request only when a store link is configured.' },
   { id: 'l1-low-stock', name: 'Low Stock Alert', description: 'Notifies the merchant when a product stock falls below 5.' },
   { id: 'r4-voice-ai', name: 'Voice AI Agent', description: 'Processes voice notes and routes intent.' },
-  { id: 'r5-human-handoff', name: 'Human Handoff Agent', description: 'Routes complex requests to human staff.' },
+  { id: HUMAN_HANDOFF_AGENT_ID, name: 'Human Handoff Agent', description: 'Routes customer conversations to the store inbox for a human response.' },
 ];
 
 function toFlow(row: PgCodFlowRow): CodFlowRow {
@@ -95,6 +148,51 @@ function toFlow(row: PgCodFlowRow): CodFlowRow {
     phoneHash: row.phone_hash,
     firstNameEnc: row.first_name_enc,
     waMessageId: row.wa_message_id,
+  };
+}
+
+function toConversation(row: PgConversationRow): ConversationRow {
+  return {
+    id: Number(row.id),
+    storeId: Number(row.store_id),
+    customerPhoneEnc: row.customer_phone_enc,
+    customerPhoneHash: row.customer_phone_hash,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toConversationMessage(row: PgConversationMessageRow): ConversationMessageRow {
+  return {
+    id: Number(row.id),
+    storeId: Number(row.store_id),
+    conversationId: Number(row.conversation_id),
+    providerMessageId: row.provider_message_id,
+    idempotencyKey: row.idempotency_key,
+    direction: row.direction,
+    sender: row.sender,
+    type: row.message_type,
+    bodyEnc: row.body_enc,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+function toHandoff(row: PgHandoffRow): HandoffSummaryRow {
+  return {
+    id: Number(row.id),
+    storeId: Number(row.store_id),
+    conversationId: Number(row.conversation_id),
+    customerPhoneEnc: row.customer_phone_enc,
+    customerPhoneHash: row.customer_phone_hash,
+    reasonEnc: row.reason_enc,
+    sourceMessageId: row.source_message_id,
+    status: row.status,
+    claimedBy: row.claimed_by,
+    claimedAt: row.claimed_at,
+    notificationStatus: row.notification_status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -315,11 +413,10 @@ export class PgRepo implements Repo {
     }
   }
 
-  // NEW METHOD: Create action request for human handoff or AI approvals
-    async createActionRequest(req: NewActionRequest): Promise<void> {
+  async createActionRequest(req: NewActionRequest): Promise<void> {
     try {
       // Generate a unique idempotency key
-      const idempotencyKey = `handoff_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+      const idempotencyKey = `action_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
       
       // Convert the reason string into a Buffer for the input_enc column
       const inputEnc = Buffer.from(JSON.stringify({ reason: req.reason, raw: req }));
@@ -379,7 +476,7 @@ export class PgRepo implements Repo {
       const overrides = new Map<string, boolean>(result.rows.map((row) => [row.id, row.enabled]));
       return DEFAULT_AGENTS.map((agent): StoreAgent => ({
         ...agent,
-        enabled: overrides.get(agent.id) ?? agent.id === 'r1-cod-confirmation',
+        enabled: overrides.get(agent.id) ?? (agent.id === codManifest.id || agent.id === THANK_YOU_AGENT_ID),
       }));
     } catch (err: unknown) {
       this.logError('getStoreAgents', err, { storeId });
@@ -399,6 +496,418 @@ export class PgRepo implements Repo {
     } catch (err: unknown) {
       this.logError('toggleStoreAgent', err, { storeId, agentId });
       return false;
+    }
+  }
+
+  async getThankYouReviewLink(storeId: number): Promise<string | null> {
+    try {
+      const result = await this.pool.query<{ review_link: string | null }>(
+        `SELECT settings->>'reviewLink' AS review_link
+         FROM store_agents
+         WHERE store_id = $1 AND agent_id = $2`,
+        [storeId, THANK_YOU_AGENT_ID],
+      );
+      return result.rows[0]?.review_link ?? null;
+    } catch (err: unknown) {
+      this.logError('getThankYouReviewLink', err, { storeId });
+      throw err;
+    }
+  }
+
+  async setThankYouReviewLink(storeId: number, reviewLink: string | null): Promise<void> {
+    try {
+      await this.pool.query(
+        `INSERT INTO store_agents (store_id, agent_id, agent_version, enabled, settings)
+         VALUES ($1, $2, $3, true, jsonb_build_object('reviewLink', $4::text))
+         ON CONFLICT (store_id, agent_id) DO UPDATE SET
+           settings = CASE
+             WHEN $4::text IS NULL THEN store_agents.settings - 'reviewLink'
+             ELSE jsonb_set(COALESCE(store_agents.settings, '{}'::jsonb), '{reviewLink}', to_jsonb($4::text), true)
+           END,
+           updated_at = now()`,
+        [storeId, THANK_YOU_AGENT_ID, THANK_YOU_AGENT_VERSION, reviewLink],
+      );
+    } catch (err: unknown) {
+      this.logError('setThankYouReviewLink', err, { storeId });
+      throw err;
+    }
+  }
+
+  async claimThankYouDelivery(storeId: number, orderId: string): Promise<boolean> {
+    try {
+      const result = await this.pool.query<{ order_id: string }>(
+        `INSERT INTO agent_delivery_attempts (store_id, agent_id, order_id)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (store_id, agent_id, order_id) DO NOTHING
+         RETURNING order_id`,
+        [storeId, THANK_YOU_AGENT_ID, orderId],
+      );
+      return result.rows.length === 1;
+    } catch (err: unknown) {
+      this.logError('claimThankYouDelivery', err, { storeId });
+      throw err;
+    }
+  }
+
+  async finishThankYouDelivery(
+    storeId: number,
+    orderId: string,
+    status: 'sent' | 'failed',
+  ): Promise<void> {
+    try {
+      const result = await this.pool.query(
+        `UPDATE agent_delivery_attempts
+         SET status = $4, updated_at = now()
+         WHERE store_id = $1 AND agent_id = $2 AND order_id = $3`,
+        [storeId, THANK_YOU_AGENT_ID, orderId, status],
+      );
+      if (result.rowCount === 0) {
+        throw new Error('Thank-you delivery was not claimed');
+      }
+    } catch (err: unknown) {
+      this.logError('finishThankYouDelivery', err, { storeId });
+      throw err;
+    }
+  }
+
+  async getOrCreateConversation(
+    storeId: number,
+    customerPhoneEnc: string,
+    customerPhoneHash: string,
+  ): Promise<ConversationRow> {
+    try {
+      const result = await this.pool.query<PgConversationRow>(
+        `INSERT INTO conversations (store_id, customer_phone_enc, customer_phone_hash)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (store_id, customer_phone_hash) DO UPDATE
+           SET customer_phone_enc = EXCLUDED.customer_phone_enc, updated_at = now()
+         RETURNING id, store_id, customer_phone_enc, customer_phone_hash, created_at, updated_at`,
+        [storeId, customerPhoneEnc, customerPhoneHash],
+      );
+      const row = result.rows[0];
+      if (!row) throw new Error('Failed to create or retrieve conversation');
+      return toConversation(row);
+    } catch (err: unknown) {
+      this.logError('getOrCreateConversation', err, { storeId });
+      throw err;
+    }
+  }
+
+  async recordConversationMessage(message: NewConversationMessage): Promise<number | null> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query<{ id: string | number }>(
+        `INSERT INTO conversation_messages (
+           store_id, conversation_id, provider_message_id, idempotency_key,
+           direction, sender, message_type, body_enc, status
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        [
+          message.storeId,
+          message.conversationId,
+          message.providerMessageId,
+          message.idempotencyKey,
+          message.direction,
+          message.sender,
+          message.type,
+          message.bodyEnc,
+          message.status,
+        ],
+      );
+      if (result.rows[0]) {
+        await client.query('UPDATE conversations SET updated_at=now() WHERE id=$1 AND store_id=$2', [
+          message.conversationId,
+          message.storeId,
+        ]);
+        await client.query(
+          `UPDATE handoffs SET updated_at=now()
+           WHERE conversation_id=$1 AND store_id=$2 AND status IN ('pending','assigned')`,
+          [message.conversationId, message.storeId],
+        );
+      }
+      await client.query('COMMIT');
+      return result.rows[0] ? Number(result.rows[0].id) : null;
+    } catch (err: unknown) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      this.logError('recordConversationMessage', err, { storeId: message.storeId });
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getConversationMessageByIdempotencyKey(
+    storeId: number,
+    idempotencyKey: string,
+  ): Promise<ConversationMessageRow | null> {
+    try {
+      const result = await this.pool.query<PgConversationMessageRow>(
+        `SELECT id, store_id, conversation_id, provider_message_id, idempotency_key,
+                direction, sender, message_type, body_enc, status, created_at
+         FROM conversation_messages WHERE store_id=$1 AND idempotency_key=$2`,
+        [storeId, idempotencyKey],
+      );
+      return result.rows[0] ? toConversationMessage(result.rows[0]) : null;
+    } catch (err: unknown) {
+      this.logError('getConversationMessageByIdempotencyKey', err, { storeId });
+      throw err;
+    }
+  }
+
+  async updateConversationMessageBody(
+    storeId: number,
+    providerMessageId: string,
+    bodyEnc: string,
+  ): Promise<void> {
+    try {
+      const result = await this.pool.query(
+        `UPDATE conversation_messages SET body_enc=$3
+         WHERE store_id=$1 AND provider_message_id=$2`,
+        [storeId, providerMessageId, bodyEnc],
+      );
+      if (!result.rowCount) throw new Error('Conversation message was not found');
+    } catch (err: unknown) {
+      this.logError('updateConversationMessageBody', err, { storeId });
+      throw err;
+    }
+  }
+
+  async finishConversationMessage(
+    messageId: number,
+    status: 'sent' | 'failed',
+    providerMessageId?: string | null,
+  ): Promise<void> {
+    try {
+      const result = await this.pool.query(
+        `UPDATE conversation_messages
+         SET status=$2, provider_message_id=COALESCE($3, provider_message_id)
+         WHERE id=$1`,
+        [messageId, status, providerMessageId ?? null],
+      );
+      if (!result.rowCount) throw new Error('Conversation message was not reserved');
+    } catch (err: unknown) {
+      this.logError('finishConversationMessage', err, { messageId, status });
+      throw err;
+    }
+  }
+
+  async getOpenHandoff(storeId: number, conversationId: number): Promise<HandoffSummaryRow | null> {
+    try {
+      const result = await this.pool.query<PgHandoffRow>(
+        `SELECT ${HANDOFF_COLUMNS}
+         FROM handoffs h
+         JOIN conversations c ON c.id=h.conversation_id AND c.store_id=h.store_id
+         WHERE h.store_id=$1 AND h.conversation_id=$2 AND h.status IN ('pending','assigned')
+         ORDER BY h.created_at DESC LIMIT 1`,
+        [storeId, conversationId],
+      );
+      return result.rows[0] ? toHandoff(result.rows[0]) : null;
+    } catch (err: unknown) {
+      this.logError('getOpenHandoff', err, { storeId, conversationId });
+      throw err;
+    }
+  }
+
+  async createHandoff(
+    input: NewHandoff,
+  ): Promise<{ handoff: HandoffSummaryRow; created: boolean }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const conversation = await client.query(
+        'SELECT id FROM conversations WHERE id=$1 AND store_id=$2 FOR UPDATE',
+        [input.conversationId, input.storeId],
+      );
+      if (!conversation.rowCount) throw new Error('Conversation not found for store');
+
+      const existingByMessage = await client.query<PgHandoffRow>(
+        `SELECT ${HANDOFF_COLUMNS}
+         FROM handoffs h
+         JOIN conversations c ON c.id=h.conversation_id AND c.store_id=h.store_id
+         WHERE h.store_id=$1 AND h.source_message_id=$2`,
+        [input.storeId, input.sourceMessageId],
+      );
+      if (existingByMessage.rows[0]) {
+        await client.query('COMMIT');
+        return { handoff: toHandoff(existingByMessage.rows[0]), created: false };
+      }
+
+      const existingOpen = await client.query<PgHandoffRow>(
+        `SELECT ${HANDOFF_COLUMNS}
+         FROM handoffs h
+         JOIN conversations c ON c.id=h.conversation_id AND c.store_id=h.store_id
+         WHERE h.store_id=$1 AND h.conversation_id=$2 AND h.status IN ('pending','assigned')
+         ORDER BY h.created_at DESC LIMIT 1`,
+        [input.storeId, input.conversationId],
+      );
+      if (existingOpen.rows[0]) {
+        await client.query('COMMIT');
+        return { handoff: toHandoff(existingOpen.rows[0]), created: false };
+      }
+
+      const inserted = await client.query<{ id: string | number }>(
+        `INSERT INTO handoffs (store_id, conversation_id, source_message_id, reason_enc)
+         VALUES ($1,$2,$3,$4) RETURNING id`,
+        [input.storeId, input.conversationId, input.sourceMessageId, input.reasonEnc],
+      );
+      const id = inserted.rows[0]?.id;
+      if (id === undefined) throw new Error('Failed to create handoff');
+      const result = await client.query<PgHandoffRow>(
+        `SELECT ${HANDOFF_COLUMNS}
+         FROM handoffs h
+         JOIN conversations c ON c.id=h.conversation_id AND c.store_id=h.store_id
+         WHERE h.id=$1`,
+        [id],
+      );
+      const row = result.rows[0];
+      if (!row) throw new Error('Created handoff could not be read');
+      await client.query('COMMIT');
+      return { handoff: toHandoff(row), created: true };
+    } catch (err: unknown) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      this.logError('createHandoff', err, { storeId: input.storeId, conversationId: input.conversationId });
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async listHandoffs(storeId: number): Promise<HandoffSummaryRow[]> {
+    try {
+      const result = await this.pool.query<PgHandoffRow>(
+        `SELECT ${HANDOFF_COLUMNS}
+         FROM handoffs h
+         JOIN conversations c ON c.id=h.conversation_id AND c.store_id=h.store_id
+         WHERE h.store_id=$1
+         ORDER BY h.updated_at DESC, h.id DESC`,
+        [storeId],
+      );
+      return result.rows.map(toHandoff);
+    } catch (err: unknown) {
+      this.logError('listHandoffs', err, { storeId });
+      throw err;
+    }
+  }
+
+  async getHandoff(storeId: number, handoffId: number): Promise<HandoffDetailRow | null> {
+    try {
+      const result = await this.pool.query<PgHandoffRow>(
+        `SELECT ${HANDOFF_COLUMNS}
+         FROM handoffs h
+         JOIN conversations c ON c.id=h.conversation_id AND c.store_id=h.store_id
+         WHERE h.store_id=$1 AND h.id=$2`,
+        [storeId, handoffId],
+      );
+      const handoff = result.rows[0];
+      if (!handoff) return null;
+      const messages = await this.pool.query<PgConversationMessageRow>(
+        `SELECT id, store_id, conversation_id, provider_message_id, idempotency_key,
+                direction, sender, message_type, body_enc, status, created_at
+         FROM conversation_messages
+         WHERE store_id=$1 AND conversation_id=$2
+         ORDER BY created_at ASC, id ASC`,
+        [storeId, handoff.conversation_id],
+      );
+      return { ...toHandoff(handoff), messages: messages.rows.map(toConversationMessage) };
+    } catch (err: unknown) {
+      this.logError('getHandoff', err, { storeId, handoffId });
+      throw err;
+    }
+  }
+
+  async claimHandoff(storeId: number, handoffId: number, claimedBy: string): Promise<boolean> {
+    try {
+      const result = await this.pool.query(
+        `UPDATE handoffs SET status='assigned', claimed_by=$3, claimed_at=now(), updated_at=now()
+         WHERE store_id=$1 AND id=$2 AND status='pending'`,
+        [storeId, handoffId, claimedBy],
+      );
+      return (result.rowCount ?? 0) === 1;
+    } catch (err: unknown) {
+      this.logError('claimHandoff', err, { storeId, handoffId });
+      throw err;
+    }
+  }
+
+  async resolveHandoff(storeId: number, handoffId: number, resolvedBy: string): Promise<boolean> {
+    try {
+      const result = await this.pool.query(
+        `UPDATE handoffs SET status='resolved', resolved_by=$3, resolved_at=now(), updated_at=now()
+         WHERE store_id=$1 AND id=$2 AND status='assigned' AND claimed_by=$3`,
+        [storeId, handoffId, resolvedBy],
+      );
+      return (result.rowCount ?? 0) === 1;
+    } catch (err: unknown) {
+      this.logError('resolveHandoff', err, { storeId, handoffId });
+      throw err;
+    }
+  }
+
+  async claimHandoffNotification(handoffId: number): Promise<boolean> {
+    try {
+      const result = await this.pool.query(
+        `UPDATE handoffs SET notification_status='claimed'
+         WHERE id=$1 AND notification_status='pending'`,
+        [handoffId],
+      );
+      return (result.rowCount ?? 0) === 1;
+    } catch (err: unknown) {
+      this.logError('claimHandoffNotification', err, { handoffId });
+      throw err;
+    }
+  }
+
+  async finishHandoffNotification(
+    handoffId: number,
+    status: Exclude<HandoffNotificationStatus, 'pending' | 'claimed'>,
+  ): Promise<void> {
+    try {
+      const result = await this.pool.query(
+        `UPDATE handoffs SET notification_status=$2, updated_at=now()
+         WHERE id=$1 AND notification_status='claimed'`,
+        [handoffId, status],
+      );
+      if (!result.rowCount) throw new Error('Handoff notification was not claimed');
+    } catch (err: unknown) {
+      this.logError('finishHandoffNotification', err, { handoffId, status });
+      throw err;
+    }
+  }
+
+  async getHandoffStaffPhoneEnc(storeId: number): Promise<string | null> {
+    try {
+      const result = await this.pool.query<{ staff_phone_enc: string | null }>(
+        `SELECT settings->>'staffPhoneEnc' AS staff_phone_enc
+         FROM store_agents WHERE store_id=$1 AND agent_id=$2`,
+        [storeId, HUMAN_HANDOFF_AGENT_ID],
+      );
+      return result.rows[0]?.staff_phone_enc ?? null;
+    } catch (err: unknown) {
+      this.logError('getHandoffStaffPhoneEnc', err, { storeId });
+      throw err;
+    }
+  }
+
+  async setHandoffStaffPhoneEnc(storeId: number, phoneEnc: string | null): Promise<void> {
+    try {
+      await this.pool.query(
+        `INSERT INTO store_agents (store_id, agent_id, agent_version, enabled, settings)
+         VALUES ($1,$2,$3,false,
+           CASE WHEN $4::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('staffPhoneEnc', $4::text) END)
+         ON CONFLICT (store_id, agent_id) DO UPDATE SET
+           settings = CASE
+             WHEN $4::text IS NULL THEN store_agents.settings - 'staffPhoneEnc'
+             ELSE jsonb_set(COALESCE(store_agents.settings, '{}'::jsonb), '{staffPhoneEnc}', to_jsonb($4::text), true)
+           END,
+           updated_at=now()`,
+        [storeId, HUMAN_HANDOFF_AGENT_ID, HUMAN_HANDOFF_AGENT_VERSION, phoneEnc],
+      );
+    } catch (err: unknown) {
+      this.logError('setHandoffStaffPhoneEnc', err, { storeId });
+      throw err;
     }
   }
 

@@ -74,7 +74,7 @@ export interface CodFlowTransitionExtra {
   closed?: boolean;
 }
 
-/** Input payload for creating a new action request (e.g., human handoff). */
+/** Input payload for creating a merchant approval request. */
 export interface NewActionRequest {
   storeId: number;
   agentId: string;
@@ -121,6 +121,66 @@ export interface StoreAgent {
   name: string;
   description: string;
   enabled: boolean;
+}
+
+export type HandoffStatus = 'pending' | 'assigned' | 'resolved';
+export type HandoffNotificationStatus = 'pending' | 'claimed' | 'sent' | 'skipped' | 'failed';
+export type ConversationMessageDirection = 'inbound' | 'outbound';
+export type ConversationMessageSender = 'customer' | 'bot' | 'staff' | 'system';
+export type ConversationMessageType = 'text' | 'voice' | 'system';
+export type ConversationMessageStatus = 'received' | 'reserved' | 'sent' | 'failed';
+
+export interface ConversationRow {
+  id: number;
+  storeId: number;
+  customerPhoneEnc: string;
+  customerPhoneHash: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface NewConversationMessage {
+  storeId: number;
+  conversationId: number;
+  providerMessageId: string | null;
+  idempotencyKey: string;
+  direction: ConversationMessageDirection;
+  sender: ConversationMessageSender;
+  type: ConversationMessageType;
+  bodyEnc: string;
+  status: ConversationMessageStatus;
+}
+
+export interface ConversationMessageRow extends NewConversationMessage {
+  id: number;
+  createdAt: Date;
+}
+
+export interface HandoffSummaryRow {
+  id: number;
+  storeId: number;
+  conversationId: number;
+  customerPhoneEnc: string;
+  customerPhoneHash: string;
+  reasonEnc: string;
+  sourceMessageId: string;
+  status: HandoffStatus;
+  claimedBy: string | null;
+  claimedAt: Date | null;
+  notificationStatus: HandoffNotificationStatus;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface HandoffDetailRow extends HandoffSummaryRow {
+  messages: ConversationMessageRow[];
+}
+
+export interface NewHandoff {
+  storeId: number;
+  conversationId: number;
+  sourceMessageId: string;
+  reasonEnc: string;
 }
 
 /** Pending action request awaiting merchant approval in the dashboard queue. */
@@ -182,11 +242,50 @@ export interface Repo {
   getStoreAgents(storeId: number): Promise<StoreAgent[]>;
   /** Enables or disables an agent for a store. */
   toggleStoreAgent(storeId: number, agentId: string, enabled: boolean): Promise<boolean>;
+  /** Reads the optional per-store review link for the post-delivery thank-you agent. */
+  getThankYouReviewLink(storeId: number): Promise<string | null>;
+  /** Saves or clears the optional per-store review link for the post-delivery thank-you agent. */
+  setThankYouReviewLink(storeId: number, reviewLink: string | null): Promise<void>;
+  /** Reserves the unique post-delivery message for a store/order before sending. */
+  claimThankYouDelivery(storeId: number, orderId: string): Promise<boolean>;
+  /** Records the outcome of a reserved post-delivery message without releasing its idempotency key. */
+  finishThankYouDelivery(storeId: number, orderId: string, status: 'sent' | 'failed'): Promise<void>;
+
+  /** Creates or retrieves the store/customer conversation using its keyed phone hash. */
+  getOrCreateConversation(storeId: number, customerPhoneEnc: string, customerPhoneHash: string): Promise<ConversationRow>;
+  /** Inserts a message once using provider ID and idempotency key uniqueness. */
+  recordConversationMessage(message: NewConversationMessage): Promise<number | null>;
+  /** Finds a store-scoped message by its idempotency key for safe retry responses. */
+  getConversationMessageByIdempotencyKey(storeId: number, idempotencyKey: string): Promise<ConversationMessageRow | null>;
+  /** Replaces the encrypted body after an inbound voice note has been transcribed. */
+  updateConversationMessageBody(storeId: number, providerMessageId: string, bodyEnc: string): Promise<void>;
+  /** Updates an outbound message after the WhatsApp send attempt. */
+  finishConversationMessage(messageId: number, status: 'sent' | 'failed', providerMessageId?: string | null): Promise<void>;
+  /** Returns the pending/assigned handoff controlling automation for a conversation. */
+  getOpenHandoff(storeId: number, conversationId: number): Promise<HandoffSummaryRow | null>;
+  /** Creates a handoff once per source message, or returns the current open handoff. */
+  createHandoff(handoff: NewHandoff): Promise<{ handoff: HandoffSummaryRow; created: boolean }>;
+  /** Lists handoffs for the authenticated store. */
+  listHandoffs(storeId: number): Promise<HandoffSummaryRow[]>;
+  /** Reads a store-scoped handoff together with its messages. */
+  getHandoff(storeId: number, handoffId: number): Promise<HandoffDetailRow | null>;
+  /** Atomically claims a pending handoff and records the staff identity and time. */
+  claimHandoff(storeId: number, handoffId: number, claimedBy: string): Promise<boolean>;
+  /** Resolves a handoff and returns the conversation to automation. */
+  resolveHandoff(storeId: number, handoffId: number, resolvedBy: string): Promise<boolean>;
+  /** Claims the optional staff notification so a retry cannot send it twice. */
+  claimHandoffNotification(handoffId: number): Promise<boolean>;
+  /** Records the outcome of the one-time staff notification attempt. */
+  finishHandoffNotification(handoffId: number, status: Exclude<HandoffNotificationStatus, 'pending' | 'claimed'>): Promise<void>;
+  /** Reads the encrypted optional staff WhatsApp recipient configured for a store. */
+  getHandoffStaffPhoneEnc(storeId: number): Promise<string | null>;
+  /** Saves or clears the encrypted optional staff WhatsApp recipient for a store. */
+  setHandoffStaffPhoneEnc(storeId: number, phoneEnc: string | null): Promise<void>;
   
   /** Lists pending action requests awaiting merchant approval. */
   getPendingApprovals(storeId: number): Promise<PendingApproval[]>;
   
-  /** Creates a new action request (e.g., human handoff) in the pending queue. */
+  /** Creates a new action request in the merchant approval queue. */
   createActionRequest(req: NewActionRequest): Promise<void>;
 
   /** Records a merchant approval or rejection decision atomically inside a transaction. */
