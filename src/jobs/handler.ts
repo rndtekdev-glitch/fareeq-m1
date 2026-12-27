@@ -17,7 +17,10 @@ import {
   type WhatsAppClient,
 } from '../whatsapp/client.js';
 
-const DEFAULT_FALLBACK_PHONE = '966500000000';
+const TEXT_REPLY =
+  'شكراً لرسالتك. للتحدث مع أحد موظفي المتجر، أرسل كلمة "موظف".\n\nThank you for your message. To speak with store staff, reply "human".';
+const VOICE_REPLY =
+  'استلمنا رسالتك الصوتية. للتحدث مع أحد موظفي المتجر، أرسل كلمة "موظف".\n\nWe received your voice message. To speak with store staff, reply "human".';
 
 export interface HandlerDeps {
   repo: Repo;
@@ -85,12 +88,6 @@ function readOrderPhone(order: Record<string, unknown>): string | null {
   return normalizePhone(mobile, typeof code === 'string' || typeof code === 'number' ? code : null);
 }
 
-function readCustomerMobile(data: unknown): string {
-  if (!isRecord(data) || !isRecord(data.customer)) return DEFAULT_FALLBACK_PHONE;
-  const mobile = data.customer.mobile;
-  return typeof mobile === 'string' && mobile.length > 0 ? mobile : DEFAULT_FALLBACK_PHONE;
-}
-
 function readCustomerFirstName(data: unknown): string {
   if (!isRecord(data) || !isRecord(data.customer)) return 'Customer';
   const firstName = data.customer.first_name;
@@ -147,7 +144,7 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
   if (merchant !== String(d.demoStoreId).trim()) return;
 
   const data = body.data;
-  d.log.info({ event, fields: fieldNames(data, 1) }, 'salla event');
+  d.log.info({ event, merchant, fields: fieldNames(data, 1) }, 'salla event');
 
   if (event === 'app.store.authorize') {
     if (!isAuthorizeData(data)) throw new Error('Invalid app.store.authorize payload');
@@ -160,7 +157,7 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
 
   const store = await d.repo.getStoreByMerchant(merchant);
   if (!store) {
-    d.log.warn({ event }, 'event for unknown store');
+    d.log.warn({ event, merchant }, 'event for unknown store');
     return;
   }
 
@@ -241,7 +238,11 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
     if (store.status !== 'active') return;
     const cartId = readOptionalId(data);
     d.log.info({ event, cartId }, 'abandoned cart detected, initiating recovery flow');
-    const phone = readCustomerMobile(data);
+    const phone = isRecord(data) ? readOrderPhone(data) : null;
+    if (!phone) {
+      d.log.warn({ event, storeId: store.id, cartId }, 'abandoned cart has no usable phone; skipping');
+      return;
+    }
     const customerName = readCustomerFirstName(data);
     try {
       const msg = `مرحباً ${customerName}، لقد تركت بعض المنتجات في سلة التسوق الخاصة بك. هل تريد إكمال طلبك؟`;
@@ -306,15 +307,7 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
         continue;
       }
 
-      let replyMsg = `مرحباً، استلمت رسالتك الصوتية:\n"${transcribedText}"\n\n`;
-      if (intentData.intent === 'sales_today') {
-        replyMsg += '📊 مبيعات اليوم: 1,500 ريال (بيانات تجريبية)\nToday\'s Sales: 1,500 SAR (Mock Data)';
-      } else if (intentData.intent === 'pending_orders') {
-        replyMsg += '📦 لديك 5 طلبات بحاجة للتأكيد (بيانات تجريبية).\nYou have 5 pending orders (Mock Data).';
-      } else {
-        replyMsg += 'عذراً، لم أفهم طلبك. جرب أن تسأل عن "المبيعات" أو "الطلبات المعلقة".\nSorry, I didn\'t understand. Try asking about "sales" or "pending orders".';
-      }
-      await sendConversationMessage(d, context, `bot:reply:${audio.messageId}`, 'bot', 'text', replyMsg);
+      await sendConversationMessage(d, context, `bot:reply:${audio.messageId}`, 'bot', 'text', VOICE_REPLY);
     } catch (err: unknown) {
       d.log.error(
         { messageId: audio.messageId, errorName: err instanceof Error ? err.name : 'UnknownError' },
@@ -354,7 +347,7 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
           `bot:reply:${message.messageId}`,
           'bot',
           'text',
-          'Hello! Aapka message Fareeq AI ko mil gaya hai. System is working perfectly! 🚀',
+          TEXT_REPLY,
         );
       }
     } catch (err: unknown) {

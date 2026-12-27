@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import type { CodState } from '../cod/stateMachine.js';
 import { KeyedMutex } from '../lib/mutex.js';
@@ -65,6 +66,7 @@ interface PgCodFlowRow {
   phone_hash: string | null;
   first_name_enc: string | null;
   wa_message_id: string | null;
+  salla_synced_at: Date | null;
 }
 
 interface PgPendingApprovalRow {
@@ -121,7 +123,7 @@ interface PgHandoffRow {
 }
 
 const FLOW_COLUMNS = `id, store_id, salla_order_id, order_ref, total_amount, currency, state,
-  phone_enc, phone_hash, first_name_enc, wa_message_id`;
+  phone_enc, phone_hash, first_name_enc, wa_message_id, salla_synced_at`;
 
 const HANDOFF_COLUMNS = `h.id, h.store_id, h.conversation_id, c.customer_phone_enc,
   c.customer_phone_hash, h.reason_enc, h.source_message_id, h.status, h.claimed_by,
@@ -148,6 +150,7 @@ function toFlow(row: PgCodFlowRow): CodFlowRow {
     phoneHash: row.phone_hash,
     firstNameEnc: row.first_name_enc,
     waMessageId: row.wa_message_id,
+    sallaSynced: row.salla_synced_at !== null,
   };
 }
 
@@ -234,6 +237,29 @@ export class PgRepo implements Repo {
       return row ? Number(row.id) : null;
     } catch (err: unknown) {
       this.logError('recordEvent', err, { source: event.source, event: event.event });
+      throw err;
+    }
+  }
+
+  async markEventQueued(id: number): Promise<void> {
+    try {
+      await this.pool.query('UPDATE webhook_events SET queued_at=now() WHERE id=$1', [id]);
+    } catch (err: unknown) {
+      this.logError('markEventQueued', err, { eventId: id });
+      throw err;
+    }
+  }
+
+  async findUnqueuedEvent(key: string): Promise<number | null> {
+    try {
+      const result = await this.pool.query<{ id: string | number }>(
+        "SELECT id FROM webhook_events WHERE idempotency_key=$1 AND queued_at IS NULL AND status='received'",
+        [key],
+      );
+      const row = result.rows[0];
+      return row ? Number(row.id) : null;
+    } catch (err: unknown) {
+      this.logError('findUnqueuedEvent', err, {});
       throw err;
     }
   }
@@ -361,6 +387,29 @@ export class PgRepo implements Repo {
     }
   }
 
+  async getCodFlowByOrder(storeId: number, sallaOrderId: string): Promise<CodFlowRow | null> {
+    try {
+      const result = await this.pool.query<PgCodFlowRow>(
+        `SELECT ${FLOW_COLUMNS} FROM cod_flows WHERE store_id=$1 AND salla_order_id=$2`,
+        [storeId, sallaOrderId],
+      );
+      const row = result.rows[0];
+      return row ? toFlow(row) : null;
+    } catch (err: unknown) {
+      this.logError('getCodFlowByOrder', err, { storeId });
+      throw err;
+    }
+  }
+
+  async markCodFlowSynced(id: number): Promise<void> {
+    try {
+      await this.pool.query('UPDATE cod_flows SET salla_synced_at=now() WHERE id=$1', [id]);
+    } catch (err: unknown) {
+      this.logError('markCodFlowSynced', err, { flowId: id });
+      throw err;
+    }
+  }
+
   async transitionCodFlow(id: number, from: CodState, to: CodState, extra?: CodFlowTransitionExtra): Promise<boolean> {
     try {
       const result = await this.pool.query(
@@ -395,7 +444,7 @@ export class PgRepo implements Repo {
     try {
       const result = await this.pool.query<PgPendingApprovalRow>(
         `SELECT id::text as id, store_id, agent_id, tool, risk, created_at
-         FROM action_requests WHERE store_id = $1 AND status = 'pending' ORDER BY created_at ASC`,
+         FROM action_requests WHERE store_id = $1 AND status = 'pending' AND expires_at > now() ORDER BY created_at ASC`,
         [storeId],
       );
       return result.rows.map((row): PendingApproval => ({
@@ -415,25 +464,19 @@ export class PgRepo implements Repo {
 
   async createActionRequest(req: NewActionRequest): Promise<void> {
     try {
-      // Generate a unique idempotency key
-      const idempotencyKey = `action_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-      
-      // Convert the reason string into a Buffer for the input_enc column
-      const inputEnc = Buffer.from(JSON.stringify({ reason: req.reason, raw: req }));
-
       await this.pool.query(
         `INSERT INTO action_requests (
           store_id, agent_id, tool, input_enc, risk, idempotency_key, channel, requested_by, status
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')`,
         [
-          req.storeId, 
-          req.agentId, 
-          req.tool, 
-          inputEnc, 
-          req.risk, 
-          idempotencyKey, 
-          'whatsapp', 
-          'customer'
+          req.storeId,
+          req.agentId,
+          req.tool,
+          Buffer.from(req.inputEnc, 'utf8'),
+          req.risk,
+          `action_${randomUUID()}`,
+          req.channel,
+          req.requestedBy,
         ],
       );
     } catch (err: unknown) {
@@ -446,16 +489,25 @@ export class PgRepo implements Repo {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const result = await client.query<{ id: string }>(
-        `UPDATE action_requests SET status = $1, executed_at = CASE WHEN $1 = 'approved' THEN now() ELSE executed_at END
-         WHERE id = $2 AND store_id = $3 AND status = 'pending' RETURNING id`,
+      const result = await client.query<{ expires_at: Date }>(
+        `UPDATE action_requests SET status = $1
+         WHERE id = $2 AND store_id = $3 AND status = 'pending' AND expires_at > now() RETURNING expires_at`,
         [decision, actionRequestId, storeId],
       );
-      if (result.rowCount === 0) {
+      const request = result.rows[0];
+      if (!request) {
         await client.query('ROLLBACK');
         return false;
       }
-      await client.query('INSERT INTO approvals (action_request_id, decision, decided_by) VALUES ($1, $2, $3)', [actionRequestId, decision, decidedBy]);
+      await client.query(
+        'INSERT INTO approvals (action_request_id, decision, decided_by, expires_at) VALUES ($1, $2, $3, $4)',
+        [actionRequestId, decision, decidedBy, request.expires_at],
+      );
+      await client.query(
+        `INSERT INTO audit_log (store_id, actor, action, target, result, action_request_id, decision)
+         VALUES ($1, $2, 'approval.decide', $3, 'ok', $4, $5)`,
+        [storeId, decidedBy, `action_request:${actionRequestId}`, actionRequestId, decision],
+      );
       await client.query('COMMIT');
       return true;
     } catch (err: unknown) {

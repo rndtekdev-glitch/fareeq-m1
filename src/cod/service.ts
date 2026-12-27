@@ -122,7 +122,12 @@ export class CodService {
     }
 
     if (!flow) {
-      return 'duplicate';
+      // A flow still in `new` means an earlier attempt failed to send: this is the retry.
+      const existing = await this.d.repo.getCodFlowByOrder(storeId, order.orderId);
+      if (existing?.state !== 'new') {
+        return 'duplicate';
+      }
+      flow = existing;
     }
 
     try {
@@ -157,7 +162,10 @@ export class CodService {
     } catch (err: unknown) {
       const notAllowed = err instanceof RecipientNotAllowedError;
       try {
-        await this.d.repo.transitionCodFlow(flow.id, 'new', 'skipped', { closed: true });
+        // Only a blocked number is final. Other failures stay `new` so the job retry sends again.
+        if (notAllowed) {
+          await this.d.repo.transitionCodFlow(flow.id, 'new', 'skipped', { closed: true });
+        }
         await this.d.repo.audit({
           storeId,
           actor: 'agent',
@@ -171,7 +179,7 @@ export class CodService {
             flowId: flow.id,
             errorName: auditErr instanceof Error ? auditErr.name : 'UnknownError',
           },
-          'failed to record skipped cod flow state',
+          'failed to record unsent cod confirmation',
         );
       }
 
@@ -212,19 +220,24 @@ export class CodService {
       }
 
       const event = parsed.action === 'confirm' ? 'shopper_confirm' : 'shopper_cancel';
-      const targetState = nextState(flow.state, event);
+      const answeredState = parsed.action === 'confirm' ? 'confirmed' : 'cancel_requested';
+      // The answer is saved before Salla is called. If Salla failed, the retry resumes here.
+      const resumesSync = flow.state === answeredState && !flow.sallaSynced;
+      const targetState = resumesSync ? answeredState : nextState(flow.state, event);
       if (!targetState) {
         return 'ignored';
       }
 
-      const wonTransition = await this.d.repo.transitionCodFlow(
-        flow.id,
-        flow.state,
-        targetState,
-        { closed: true },
-      );
-      if (!wonTransition) {
-        return 'ignored';
+      if (!resumesSync) {
+        const wonTransition = await this.d.repo.transitionCodFlow(
+          flow.id,
+          flow.state,
+          targetState,
+          { closed: true },
+        );
+        if (!wonTransition) {
+          return 'ignored';
+        }
       }
 
       if (targetState === 'confirmed') {
@@ -236,6 +249,7 @@ export class CodService {
             this.d.confirmedStatusSlug,
           );
         }
+        await this.d.repo.markCodFlowSynced(flow.id);
         await this.safeReply(reply.from, 'تم تأكيد طلبك، شكراً لك ✅');
       } else {
         // One Rule safety invariant: never cancel a Salla order automatically; tag for review only.
@@ -244,6 +258,7 @@ export class CodService {
           flow.sallaOrderId,
           this.d.cancelRequestedTag,
         );
+        await this.d.repo.markCodFlowSynced(flow.id);
         await this.safeReply(reply.from, 'وصلنا طلب الإلغاء، وبيتواصل معك المتجر قريباً.');
       }
 

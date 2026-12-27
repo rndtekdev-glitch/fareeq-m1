@@ -33,6 +33,8 @@ export interface CodFlowRow {
   phoneHash: string | null;
   firstNameEnc: string | null;
   waMessageId: string | null;
+  /** `true` once Salla accepted the tag/status for the shopper's answer. */
+  sallaSynced: boolean;
 }
 
 /** Input payload for creating a new COD confirmation flow. */
@@ -80,7 +82,10 @@ export interface NewActionRequest {
   agentId: string;
   tool: string;
   risk: string;
-  reason: string;
+  /** Tool input encrypted with FieldCrypto; it may contain customer data. */
+  inputEnc: string;
+  channel: string;
+  requestedBy: string;
 }
 
 /** Structured audit log entry. Must never contain raw tokens or unencrypted PII. */
@@ -202,6 +207,10 @@ export interface PendingApproval {
 export interface Repo {
   /** Inserts a webhook event idempotently. Returns its internal ID, or `null` if already seen. */
   recordEvent(event: NewWebhookEvent): Promise<number | null>;
+  /** Marks an event as safely handed to the job queue. */
+  markEventQueued(id: number): Promise<void>;
+  /** Returns the ID of an already recorded event that never reached the queue, else `null`. */
+  findUnqueuedEvent(key: string): Promise<number | null>;
   /** Fetches a stored webhook event by internal ID. */
   getEvent(id: number): Promise<WebhookEventRow | null>;
   /** Updates the processing status of a stored webhook event. */
@@ -228,6 +237,10 @@ export interface Repo {
   createCodFlow(flow: NewCodFlow): Promise<CodFlowRow | null>;
   /** Fetches a COD confirmation flow by internal ID. */
   getCodFlow(id: number): Promise<CodFlowRow | null>;
+  /** Fetches the COD confirmation flow of a Salla order. */
+  getCodFlowByOrder(storeId: number, sallaOrderId: string): Promise<CodFlowRow | null>;
+  /** Records that Salla accepted the tag/status for a closed flow. */
+  markCodFlowSynced(id: number): Promise<void>;
   /** Atomically transitions a COD flow from `from` to `to` using compare-and-set semantics. */
   transitionCodFlow(
     id: number,

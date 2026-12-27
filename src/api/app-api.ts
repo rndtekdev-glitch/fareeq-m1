@@ -67,8 +67,6 @@ export interface AgentSummaryResponse {
   name: string;
   role: string;
   status: 'active' | 'paused';
-  tasks_today: number;
-  response_time: string;
 }
 
 export interface ApprovalItemResponse {
@@ -76,18 +74,16 @@ export interface ApprovalItemResponse {
   title: string;
   description: string;
   agent: string;
-  amount: string;
-  order_number: string;
+  risk: string;
   requested_at: string;
 }
 
 export interface StaffCallItemResponse {
-  order_number: string;
-  customer_name: string;
-  city: string;
-  phone: string;
+  /** Salla order ID, or `null` for an expired approval. */
+  order_id: string | null;
+  title: string | null;
+  source: 'cod_flow' | 'expired_approval';
   reason: string;
-  priority: 'high' | 'medium' | 'normal';
 }
 
 function extractBearerToken(authorizationHeader: string | undefined): string | null {
@@ -158,8 +154,6 @@ export async function appApiRoutes(
         name: agent.name,
         role: agent.description,
         status: agent.enabled ? 'active' : 'paused',
-        tasks_today: agent.enabled ? 12 : 0,
-        response_time: 'Fast',
       }));
       return { agents: formatted };
     } catch (err: unknown) {
@@ -369,9 +363,8 @@ export async function appApiRoutes(
         title: item.tool,
         description: item.reason,
         agent: item.agent_id,
-        amount: 'High Risk',
-        order_number: 'N/A',
-        requested_at: new Date(item.created_at).toLocaleDateString(),
+        risk: item.risk,
+        requested_at: new Date(item.created_at).toISOString(),
       }));
       return { items: formattedItems };
     } catch (err: unknown) {
@@ -397,12 +390,10 @@ export async function appApiRoutes(
     try {
       const list = await repo.getStaffCallList(request.storeId);
       const formattedList: StaffCallItemResponse[] = list.map((item) => ({
-        order_number: item.salla_order_id || 'N/A',
-        customer_name: item.title || 'Customer',
-        city: 'Saudi Arabia',
-        phone: '+966500000000',
-        reason: `Order state is ${item.state}`,
-        priority: 'high',
+        order_id: item.salla_order_id,
+        title: item.title,
+        source: item.source,
+        reason: item.source === 'cod_flow' ? 'COD order not confirmed' : 'Approval expired',
       }));
       return { items: formattedList };
     } catch (err: unknown) {

@@ -73,6 +73,7 @@ const DEFAULT_AGENTS: ReadonlyArray<Omit<StoreAgent, 'enabled'>> = [
 export class MemoryRepo implements Repo {
   readonly events = new Map<number, MemoryEventRecord>();
   readonly keys = new Set<string>();
+  readonly queuedEvents = new Set<number>();
   readonly stores = new Map<number, StoreRow>();
   readonly tokens = new Map<number, TokenRow>();
   readonly flows = new Map<number, CodFlowRow & { deleteAfter: Date | null }>();
@@ -112,6 +113,21 @@ export class MemoryRepo implements Repo {
       status: 'received',
     });
     return id;
+  }
+
+  /** @inheritdoc */
+  async markEventQueued(id: number): Promise<void> {
+    this.queuedEvents.add(id);
+  }
+
+  /** @inheritdoc */
+  async findUnqueuedEvent(key: string): Promise<number | null> {
+    for (const event of this.events.values()) {
+      if (event.key === key && event.status === 'received' && !this.queuedEvents.has(event.id)) {
+        return event.id;
+      }
+    }
+    return null;
   }
 
   /** @inheritdoc */
@@ -220,6 +236,7 @@ export class MemoryRepo implements Repo {
       phoneHash: flow.phoneHash,
       firstNameEnc: flow.firstNameEnc,
       waMessageId: null,
+      sallaSynced: false,
       deleteAfter: flow.deleteAfter,
     };
     this.flows.set(row.id, row);
@@ -229,6 +246,20 @@ export class MemoryRepo implements Repo {
   /** @inheritdoc */
   async getCodFlow(id: number): Promise<CodFlowRow | null> {
     return this.flows.get(id) ?? null;
+  }
+
+  /** @inheritdoc */
+  async getCodFlowByOrder(storeId: number, sallaOrderId: string): Promise<CodFlowRow | null> {
+    for (const flow of this.flows.values()) {
+      if (flow.storeId === storeId && flow.sallaOrderId === sallaOrderId) return flow;
+    }
+    return null;
+  }
+
+  /** @inheritdoc */
+  async markCodFlowSynced(id: number): Promise<void> {
+    const flow = this.flows.get(id);
+    if (flow) flow.sallaSynced = true;
   }
 
   /** @inheritdoc */
@@ -540,7 +571,7 @@ export class MemoryRepo implements Repo {
       agent_id: req.agentId,
       tool: req.tool,
       risk: req.risk,
-      reason: req.reason,
+      reason: `Agent '${req.agentId}' wants to run '${req.tool}'`,
       created_at: new Date(),
       status: 'pending',
     });

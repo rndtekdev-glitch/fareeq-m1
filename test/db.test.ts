@@ -27,6 +27,7 @@ describe.skipIf(!url)('Postgres integration', () => {
       '004_seed_cod_agent.sql',
       '005_seed_thank_you_agent.sql',
       '006_human_handoff.sql',
+      '007_reliability_and_approvals.sql',
     ]);
     expect(await migrate(pool)).toEqual([]); // second run applies nothing
   });
@@ -227,6 +228,53 @@ describe.skipIf(!url)('Postgres integration', () => {
     expect(await repo.createCodFlow({ storeId: store.id, sallaOrderId: '1', orderRef: 'R', totalAmount: 10, currency: 'SAR', state: 'new', phoneEnc: null, phoneHash: null, firstNameEnc: null, deleteAfter: null })).toBeNull();
     const wins = await Promise.all([repo.transitionCodFlow(flow!.id, 'awaiting', 'confirmed', { closed: true }), repo.transitionCodFlow(flow!.id, 'awaiting', 'cancel_requested', { closed: true })]);
     expect(wins.filter(Boolean)).toHaveLength(1);
+  });
+
+  it('approves and rejects requests, keeps the input encrypted, and audits the decision', async () => {
+    const repo = new PgRepo(pool);
+    const crypto = new FieldCrypto(KEY_A, KEY_B);
+    const store = await repo.upsertStore('approval-test');
+    const request = (tool: string) => repo.createActionRequest({
+      storeId: store.id, agentId: 'a', tool, risk: 'high', channel: 'whatsapp', requestedBy: 'agent',
+      inputEnc: crypto.encrypt(JSON.stringify({ phone: PHONE })),
+    });
+    for (const tool of ['t.approve', 't.reject', 't.expire']) await request(tool);
+    const ids = new Map((await repo.getPendingApprovals(store.id)).map((a) => [a.tool, a.id]));
+    expect(ids.size).toBe(3);
+
+    const stored = await pool.query("SELECT convert_from(input_enc, 'UTF8') AS v FROM action_requests WHERE store_id=$1", [store.id]);
+    for (const row of stored.rows) {
+      expect(row.v).not.toContain(PHONE);
+      expect(JSON.parse(crypto.decrypt(row.v))).toEqual({ phone: PHONE });
+    }
+
+    const other = await repo.upsertStore('approval-other');
+    expect(await repo.decideApproval(other.id, ids.get('t.approve')!, 'approved', 'x')).toBe(false);
+    expect(await repo.decideApproval(store.id, ids.get('t.approve')!, 'approved', 'owner')).toBe(true);
+    expect(await repo.decideApproval(store.id, ids.get('t.approve')!, 'rejected', 'owner')).toBe(false);
+    expect(await repo.decideApproval(store.id, ids.get('t.reject')!, 'rejected', 'owner')).toBe(true);
+    const audit = await pool.query("SELECT decision FROM audit_log WHERE store_id=$1 AND action='approval.decide' ORDER BY id", [store.id]);
+    expect(audit.rows.map((r) => r.decision)).toEqual(['approved', 'rejected']);
+
+    // Once expired it leaves the queue, can no longer be approved, and reaches the staff list.
+    await pool.query("UPDATE action_requests SET expires_at = now() - interval '1 minute' WHERE id=$1", [ids.get('t.expire')]);
+    expect(await repo.getPendingApprovals(store.id)).toEqual([]);
+    expect(await repo.decideApproval(store.id, ids.get('t.expire')!, 'approved', 'owner')).toBe(false);
+    expect(await repo.getStaffCallList(store.id)).toMatchObject([{ source: 'expired_approval', title: 't.expire', state: 'expired' }]);
+  });
+
+  it('finds events that never reached the queue, and tracks the Salla sync of a flow', async () => {
+    const repo = new PgRepo(pool);
+    const id = (await repo.recordEvent({ source: 'salla', key: 'lost-1', event: 'order.created', merchantId: '1', payloadEnc: 'x' }))!;
+    expect(await repo.findUnqueuedEvent('lost-1')).toBe(id);
+    await repo.markEventQueued(id);
+    expect(await repo.findUnqueuedEvent('lost-1')).toBeNull();
+
+    const store = await repo.upsertStore('sync-test');
+    const flow = (await repo.createCodFlow({ storeId: store.id, sallaOrderId: 'o1', orderRef: null, totalAmount: null, currency: null, state: 'new', phoneEnc: null, phoneHash: null, firstNameEnc: null, deleteAfter: null }))!;
+    expect(await repo.getCodFlowByOrder(store.id, 'o1')).toMatchObject({ id: flow.id, sallaSynced: false });
+    await repo.markCodFlowSynced(flow.id);
+    expect((await repo.getCodFlow(flow.id))!.sallaSynced).toBe(true);
   });
 
   it('delivers a job through pg-boss to the worker handler', async () => {
