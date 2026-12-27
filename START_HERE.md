@@ -39,4 +39,6 @@ sends thank-you messages, and passes customers to store staff.
 
 ## Warning
 
+The version on Railway is old and still accepts the public `demo-token` (checked 28 December 2026). See [docs/15-live-run.md](docs/15-live-run.md).
+
 Login is not yet tested inside the real Salla dashboard. Do that (item 14) before you use real customer data.

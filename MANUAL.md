@@ -159,7 +159,7 @@ Fareeq cannot complete COD, voice, or handoff flows without these services.
    - Local: `https://<your-cloudflare-tunnel>/webhook/salla`
    - Live: `https://fareeq-m1-production-0b086471.up.railway.app/webhook/salla`
 4. Enable signature verification.
-5. Subscribe at least to `app.store.authorize`, `app.uninstalled`, and `order.created`.
+5. Subscribe at least to `app.store.authorize`, `app.uninstalled`, `order.created`, and `order.status.updated` (for the thank-you message).
 6. Grant `orders.read_write` so Fareeq can add tags.
 7. Install the app on the **demo store only**.
 8. Enable cash on delivery and shipping rates on the demo store, or checkout fails.
