@@ -42,14 +42,18 @@ export function verifyMetaSignature(
 /**
  * Verifies Salla webhook signature.
  * Header: X-Salla-Signature (raw HMAC-SHA256 hex or sha256=<hex>)
+ * When X-Salla-Security-Strategy is present it must be "Signature"; other strategies are refused.
  */
 export function verifySallaSignature(
   rawBody: Buffer,
   signatureHeader: string | string[] | undefined,
   webhookSecret: string,
-  _strategyHeader?: string | string[] | undefined,
+  strategyHeader?: string | string[] | undefined,
 ): boolean {
   if (!Buffer.isBuffer(rawBody) || rawBody.length === 0 || !webhookSecret) return false;
+
+  const strategy = Array.isArray(strategyHeader) ? strategyHeader[0] : strategyHeader;
+  if (strategy !== undefined && strategy.trim().toLowerCase() !== 'signature') return false;
 
   const header = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
   if (typeof header !== 'string') return false;

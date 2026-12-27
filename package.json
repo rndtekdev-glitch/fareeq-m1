@@ -11,6 +11,7 @@
     "dev": "npm run build && node scripts/dev.mjs",
     "dev:api": "tsx watch --clear-screen=false src/api.ts",
     "dev:worker": "tsx watch --clear-screen=false src/worker.ts",
+    "start": "node dist/api.js",
     "start:api": "node dist/api.js",
     "start:worker": "node dist/worker.js",
     "build": "tsc -p tsconfig.json",
