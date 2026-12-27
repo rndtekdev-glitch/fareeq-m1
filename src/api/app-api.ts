@@ -1,9 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { codManifest } from '../cod/manifest.js';
+import type { CodService } from '../cod/service.js';
 import { HUMAN_HANDOFF_AGENT_ID } from '../agents/handoff.js';
 import { THANK_YOU_AGENT_ID } from '../agents/templates.js';
-import type { HandoffSummaryRow, Repo } from '../db/types.js';
+import type { HandoffSummaryRow, PendingApproval, Repo, StaffCallListItem } from '../db/types.js';
 import { normalizePhone, type FieldCrypto } from '../lib/crypto.js';
 import type { Logger } from '../logger.js';
 import type { WhatsAppClient } from '../whatsapp/client.js';
@@ -36,8 +37,14 @@ const decideApprovalBodySchema = z.object({
   decision: z.enum(['approved', 'rejected']),
 });
 
-const handoffIdParamSchema = z.object({
+const numericIdParamSchema = z.object({
   id: z.coerce.number().int().positive(),
+});
+
+const approvalIdParamSchema = z.object({ id: z.uuid() });
+
+const resolveCallBodySchema = z.object({
+  outcome: z.enum(['confirmed', 'cancel_requested']),
 });
 
 const staffReplyBodySchema = z.object({
@@ -78,14 +85,74 @@ export interface ApprovalItemResponse {
   agent: string;
   risk: string;
   requested_at: string;
+  /** What exactly would be done, or `null` when the saved input cannot be read. */
+  details: Array<{ label: string; value: string }> | null;
 }
 
 export interface StaffCallItemResponse {
+  id: string;
   /** Salla order ID, or `null` for an expired approval. */
   order_id: string | null;
   title: string | null;
   source: 'cod_flow' | 'expired_approval';
   reason: string;
+  name: string | null;
+  /** International digits, e.g. `966500000001`. Only signed-in staff of the store get this. */
+  phone: string | null;
+  amount: string | null;
+  currency: string | null;
+  created_at: string;
+}
+
+function decryptOrNull(crypto: FieldCrypto, value: string | null): string | null {
+  if (!value) return null;
+  try {
+    return crypto.decrypt(value);
+  } catch {
+    return null;
+  }
+}
+
+function readDetails(crypto: FieldCrypto, inputEnc: string): ApprovalItemResponse['details'] {
+  const text = decryptOrNull(crypto, inputEnc);
+  if (text === null) return null;
+  try {
+    const input: unknown = JSON.parse(text);
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) return null;
+    return Object.entries(input).map(([label, value]) => ({
+      label,
+      value: typeof value === 'string' ? value : JSON.stringify(value),
+    }));
+  } catch {
+    return null;
+  }
+}
+
+function formatApproval(crypto: FieldCrypto, item: PendingApproval): ApprovalItemResponse {
+  return {
+    id: item.id,
+    title: item.tool,
+    description: item.reason,
+    agent: item.agent_id,
+    risk: item.risk,
+    requested_at: item.created_at.toISOString(),
+    details: readDetails(crypto, item.input_enc),
+  };
+}
+
+function formatStaffCall(crypto: FieldCrypto, item: StaffCallListItem): StaffCallItemResponse {
+  return {
+    id: item.id,
+    order_id: item.salla_order_id,
+    title: item.title,
+    source: item.source,
+    reason: item.source === 'cod_flow' ? 'COD order not confirmed' : 'Approval expired',
+    name: decryptOrNull(crypto, item.first_name_enc),
+    phone: decryptOrNull(crypto, item.phone_enc),
+    amount: item.total_amount,
+    currency: item.currency,
+    created_at: item.created_at.toISOString(),
+  };
 }
 
 function extractBearerToken(authorizationHeader: string | undefined): string | null {
@@ -111,6 +178,7 @@ export async function appApiRoutes(
   log: Logger,
   crypto: FieldCrypto,
   wa: WhatsAppClient,
+  cod: CodService,
   signer: SessionSigner,
 ): Promise<void> {
   fastify.decorateRequest('storeId', 0);
@@ -137,16 +205,23 @@ export async function appApiRoutes(
     }
   });
 
-  // NEW DASHBOARD ROUTE (Aggregated Data for new UI)
+  // Everything the dashboard shows, in one call. It is polled, so it returns open items only.
   fastify.get('/dashboard', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
-      const [agents, approvals, staffCallList] = await Promise.all([
+      const [agents, approvals, staffCallList, handoffs] = await Promise.all([
         repo.getStoreAgents(request.storeId),
         repo.getPendingApprovals(request.storeId),
         repo.getStaffCallList(request.storeId),
+        repo.listHandoffs(request.storeId),
       ]);
-
-      return { agents, approvals, staffCallList };
+      return {
+        agents,
+        approvals: approvals.map((item) => formatApproval(crypto, item)),
+        staffCallList: staffCallList.map((item) => formatStaffCall(crypto, item)),
+        handoffs: handoffs
+          .filter((handoff) => handoff.status !== 'resolved')
+          .map((handoff) => formatHandoffSummary(crypto, handoff, request.actor)),
+      };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, 'GET /dashboard', request.storeId);
     }
@@ -213,7 +288,7 @@ export async function appApiRoutes(
 
   fastify.get('/handoffs/:id', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
-      const { id } = handoffIdParamSchema.parse(request.params);
+      const { id } = numericIdParamSchema.parse(request.params);
       const handoff = await repo.getHandoff(request.storeId, id);
       if (!handoff) return reply.status(404).send({ error: 'Handoff not found' });
       return {
@@ -235,7 +310,7 @@ export async function appApiRoutes(
 
   fastify.post('/handoffs/:id/claim', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
-      const { id } = handoffIdParamSchema.parse(request.params);
+      const { id } = numericIdParamSchema.parse(request.params);
       const claimed = await repo.claimHandoff(request.storeId, id, request.actor);
       if (!claimed) return reply.status(409).send({ error: 'Handoff is not available to claim' });
       await repo.audit({
@@ -255,7 +330,7 @@ export async function appApiRoutes(
     let reservedMessageId: number | null = null;
     let sendAttemptFailed = false;
     try {
-      const { id } = handoffIdParamSchema.parse(request.params);
+      const { id } = numericIdParamSchema.parse(request.params);
       const body = staffReplyBodySchema.parse(request.body);
       const handoff = await repo.getHandoff(request.storeId, id);
       if (!handoff) return reply.status(404).send({ error: 'Handoff not found' });
@@ -321,7 +396,7 @@ export async function appApiRoutes(
 
   fastify.post('/handoffs/:id/resolve', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
-      const { id } = handoffIdParamSchema.parse(request.params);
+      const { id } = numericIdParamSchema.parse(request.params);
       const resolved = await repo.resolveHandoff(request.storeId, id, request.actor);
       if (!resolved) return reply.status(409).send({ error: 'Handoff is already resolved or not found' });
       await repo.audit({
@@ -365,15 +440,7 @@ export async function appApiRoutes(
   fastify.get('/approvals', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       const items = await repo.getPendingApprovals(request.storeId);
-      const formattedItems: ApprovalItemResponse[] = items.map((item) => ({
-        id: item.id,
-        title: item.tool,
-        description: item.reason,
-        agent: item.agent_id,
-        risk: item.risk,
-        requested_at: new Date(item.created_at).toISOString(),
-      }));
-      return { items: formattedItems };
+      return { items: items.map((item) => formatApproval(crypto, item)) };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, 'GET /approvals', request.storeId);
     }
@@ -382,7 +449,7 @@ export async function appApiRoutes(
   // POST /app-api/v1/approvals/:id/decide
   fastify.post('/approvals/:id/decide', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
-      const { id: actionRequestId } = idParamSchema.parse(request.params);
+      const { id: actionRequestId } = approvalIdParamSchema.parse(request.params);
       const body = decideApprovalBodySchema.parse(request.body);
       const success = await repo.decideApproval(request.storeId, actionRequestId, body.decision, request.actor);
       if (!success) return reply.status(404).send({ error: 'Approval not found or already decided' });
@@ -396,15 +463,38 @@ export async function appApiRoutes(
   fastify.get('/staff-call-list', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       const list = await repo.getStaffCallList(request.storeId);
-      const formattedList: StaffCallItemResponse[] = list.map((item) => ({
-        order_id: item.salla_order_id,
-        title: item.title,
-        source: item.source,
-        reason: item.source === 'cod_flow' ? 'COD order not confirmed' : 'Approval expired',
-      }));
-      return { items: formattedList };
+      return { items: list.map((item) => formatStaffCall(crypto, item)) };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, 'GET /staff-call-list', request.storeId);
+    }
+  });
+
+  // Staff called the customer about an unconfirmed COD order and save the answer.
+  fastify.post('/staff-call-list/cod/:id/resolve', async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { id } = numericIdParamSchema.parse(request.params);
+      const { outcome } = resolveCallBodySchema.parse(request.body);
+      const result = await cod.resolveByStaff(request.storeId, id, outcome, request.actor);
+      if (result === 'not_on_list') {
+        return reply.status(409).send({ error: 'This order is no longer on the list' });
+      }
+      if (result === 'salla_failed') {
+        return reply.status(502).send({ error: 'Salla did not save the answer. The order is still on the list; please try again.' });
+      }
+      return { success: true, outcome };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, 'POST /staff-call-list/cod/:id/resolve', request.storeId);
+    }
+  });
+
+  fastify.post('/staff-call-list/approval/:id/dismiss', async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { id } = approvalIdParamSchema.parse(request.params);
+      const dismissed = await repo.decideApproval(request.storeId, id, 'expired', request.actor);
+      if (!dismissed) return reply.status(409).send({ error: 'This item is no longer on the list' });
+      return { success: true };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, 'POST /staff-call-list/approval/:id/dismiss', request.storeId);
     }
   });
 }

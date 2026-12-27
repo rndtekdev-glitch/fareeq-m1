@@ -23,7 +23,7 @@ async function setup(env: Record<string, string> = {}) {
   const queue = new InlineQueue();
   const svc = buildServices(cfg, repo, silentLog(), queue, { fetchFn: ff.fn, sleep: async () => {} });
   queue.setHandler(svc.handler);
-  const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa);
+  const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa, svc.cod);
   const store = await repo.upsertStore(DEMO);
   await svc.tokens.saveFromAuthorize(store.id, { access_token: 'A', refresh_token: 'R', expires: Math.floor(Date.now() / 1000) + 14 * 86400 });
   let n = 0;

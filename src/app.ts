@@ -103,6 +103,7 @@ export async function buildApp(
   log: Logger,
   crypto: FieldCrypto,
   wa: WhatsAppClient,
+  cod: CodService,
   http: HttpOptions = {},
 ): Promise<FastifyInstance> {
   const signer = new SessionSigner(cfg.FIELD_ENCRYPTION_KEY);
@@ -147,7 +148,7 @@ export async function buildApp(
     // App API routes
     await app.register(
       async (scope): Promise<void> => {
-        await appApiRoutes(scope, repo, cfg.DEMO_STORE_ID, log, crypto, wa, signer);
+        await appApiRoutes(scope, repo, cfg.DEMO_STORE_ID, log, crypto, wa, cod, signer);
       },
       { prefix: '/app-api/v1' },
     );
@@ -155,7 +156,8 @@ export async function buildApp(
     const publicRoot = path.join(process.cwd(), 'public');
     app.get('/', async (_request, reply) => {
       const index = await readFile(path.join(publicRoot, 'index.html'), 'utf8');
-      const scriptTag = '<script type="module" src="/ui/agent-toggles.js"></script>';
+      const scriptTag =
+        '<script type="module" src="/ui/agent-toggles.js"></script><script type="module" src="/ui/live-panels.js"></script>';
       if (!index.includes('</body>') || !index.includes('<head>')) {
         throw new Error('Dashboard index is missing its head or closing body tag');
       }
@@ -195,6 +197,11 @@ export async function buildApp(
         path.join(process.cwd(), 'dist', 'ui', 'agent-toggles.js'),
         'utf8',
       );
+      return reply.type('application/javascript; charset=utf-8').send(script);
+    });
+
+    app.get('/ui/live-panels.js', async (_request, reply) => {
+      const script = await readFile(path.join(process.cwd(), 'dist', 'ui', 'live-panels.js'), 'utf8');
       return reply.type('application/javascript; charset=utf-8').send(script);
     });
 

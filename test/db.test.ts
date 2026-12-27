@@ -176,7 +176,7 @@ describe.skipIf(!url)('Postgres integration', () => {
     const queue = new InlineQueue();
     const svc = buildServices(cfg, repo, silentLog(), queue, { fetchFn: ff.fn, sleep: async () => {} });
     queue.setHandler(svc.handler);
-    const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa);
+    const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa, svc.cod);
     const store = await repo.upsertStore(DEMO);
     const headers = staffHeaders();
     const post = (path: string, payload: object = {}) =>
@@ -244,6 +244,8 @@ describe.skipIf(!url)('Postgres integration', () => {
     for (const tool of ['t.approve', 't.reject', 't.expire']) await request(tool);
     const ids = new Map((await repo.getPendingApprovals(store.id)).map((a) => [a.tool, a.id]));
     expect(ids.size).toBe(3);
+    expect(await repo.decideApproval(store.id, ids.get('t.expire')!, 'expired', 'owner')).toBe(false); // still open
+    expect(JSON.parse(crypto.decrypt((await repo.getPendingApprovals(store.id))[0]!.input_enc))).toEqual({ phone: PHONE });
 
     const stored = await pool.query("SELECT convert_from(input_enc, 'UTF8') AS v FROM action_requests WHERE store_id=$1", [store.id]);
     for (const row of stored.rows) {
@@ -264,6 +266,9 @@ describe.skipIf(!url)('Postgres integration', () => {
     expect(await repo.getPendingApprovals(store.id)).toEqual([]);
     expect(await repo.decideApproval(store.id, ids.get('t.expire')!, 'approved', 'owner')).toBe(false);
     expect(await repo.getStaffCallList(store.id)).toMatchObject([{ source: 'expired_approval', title: 't.expire', state: 'expired' }]);
+    expect(await repo.decideApproval(other.id, ids.get('t.expire')!, 'expired', 'owner')).toBe(false);
+    expect(await repo.decideApproval(store.id, ids.get('t.expire')!, 'expired', 'owner')).toBe(true);
+    expect(await repo.getStaffCallList(store.id)).toEqual([]);
   });
 
   it('finds events that never reached the queue, and tracks the Salla sync of a flow', async () => {

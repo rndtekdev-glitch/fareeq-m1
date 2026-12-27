@@ -17,7 +17,7 @@ async function setup(reply: () => Response | Promise<Response> = accepted, env: 
   const queue = new InlineQueue();
   const http = { fetchFn: ff.fn, sleep: async () => {} };
   const svc = buildServices(cfg, repo, silentLog(), queue, http);
-  const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa, http);
+  const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa, svc.cod, http);
   const store = await repo.upsertStore(DEMO);
   const login = (payload: object = { token: 'em_tok_1' }) =>
     app.inject({ method: 'POST', url: '/app-api/v1/session', payload });
@@ -87,7 +87,8 @@ describe('Session', () => {
     const { app } = await setup();
     for (const [method, path] of [['GET', 'agents'], ['PATCH', 'agents/x'], ['GET', 'handoffs'], ['GET', 'handoffs/1'],
       ['POST', 'handoffs/1/claim'], ['POST', 'handoffs/1/replies'], ['POST', 'handoffs/1/resolve'], ['GET', 'approvals'],
-      ['POST', 'approvals/1/decide'], ['GET', 'staff-call-list']] as const) {
+      ['POST', 'approvals/1/decide'], ['GET', 'staff-call-list'],
+      ['POST', 'staff-call-list/cod/1/resolve'], ['POST', 'staff-call-list/approval/1/dismiss'], ['GET', 'dashboard']] as const) {
       const res = await app.inject({ method, url: `/app-api/v1/${path}`, ...(method === 'GET' ? {} : { payload: {} }) });
       expect(res.statusCode, `${method} ${path}`).toBe(401);
     }

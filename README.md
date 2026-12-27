@@ -198,7 +198,7 @@ No security or compliance certification is claimed.
 Known limitations
 Limitation	Detail	Resolution
 Meta Sandbox	WhatsApp messages reach verified test numbers only.	Complete Meta Business Verification and move to production.
-Dashboard live data	Fixed on build/v1: the API looked up the wrong store id. Unanswered COD orders reach the Staff Call List after the timeout.	PLAN.md item 11.
+Dashboard live data	Works on build/v1. Approve only saves the decision; approved actions are not run yet.	PLAN.md item 13.
 
 Likely causes of the dashboard issue (to check, not yet confirmed):
 

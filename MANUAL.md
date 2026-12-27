@@ -323,6 +323,9 @@ Human handoff endpoints (they need the same session as the dashboard):
 - `POST /app-api/v1/handoffs/:id/claim`
 - `POST /app-api/v1/handoffs/:id/replies` with `clientMessageId` and `text`
 - `POST /app-api/v1/handoffs/:id/resolve` to explicitly resume automation
+- `POST /app-api/v1/approvals/:id/decide` with `decision`: `approved` or `rejected`
+- `POST /app-api/v1/staff-call-list/cod/:id/resolve` with `outcome`: `confirmed` or `cancel_requested`. It tags the Salla order
+- `POST /app-api/v1/staff-call-list/approval/:id/dismiss` to remove an expired approval
 - `GET/PUT /app-api/v1/agents/r5-human-handoff/settings` to read or set the optional staff WhatsApp recipient
 
 Staff actions record the signed-in Salla user, for example `salla:987654`. Staff notifications use the existing WhatsApp integration and are sent only to a configured, allowlisted number. Migration `006_human_handoff.sql` creates the persisted conversation and handoff schema.

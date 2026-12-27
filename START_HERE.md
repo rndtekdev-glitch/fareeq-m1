@@ -22,7 +22,8 @@ sends thank-you messages, and passes customers to store staff.
 | `src/jobs/handler.ts` | Decides what each event does |
 | `src/cod/` | COD flow (fixed code, no AI) |
 | `src/core/`, `src/agent-tools/` | Policy engine and tools. **Not connected yet** (item 12) |
-| `src/ui/`, `public/` | Handoff inbox and the built dashboard |
+| `public/` | The built dashboard. Its Next.js source is not in this repo |
+| `src/ui/` | Scripts added to that page (login, agent switches, live lists) and the inbox |
 | `migrations/` | Database changes, applied in order |
 
 ## Rules

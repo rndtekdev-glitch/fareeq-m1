@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import type { CodState } from '../cod/stateMachine.js';
 import { KeyedMutex } from '../lib/mutex.js';
 import type {
+  ApprovalDecision,
   AuditEntry,
   CodFlowRow,
   CodFlowTransitionExtra,
@@ -34,7 +36,8 @@ interface MemoryEventRecord extends WebhookEventRow {
 }
 
 interface MemoryApprovalRecord extends PendingApproval {
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | ApprovalDecision;
+  expiresAt: Date;
   decidedBy?: string;
 }
 
@@ -89,7 +92,6 @@ export class MemoryRepo implements Repo {
   readonly handoffs = new Map<number, HandoffSummaryRow>();
   readonly handoffStaffPhones = new Map<number, string>();
   readonly approvals = new Map<string, MemoryApprovalRecord>();
-  readonly staffCallItems: StaffCallListItem[] = [];
 
   private storeSeq = 1;
   private eventSeq = 1;
@@ -334,7 +336,23 @@ export class MemoryRepo implements Repo {
         created_at: flow.createdAt,
         updated_at: flow.updatedAt,
       }));
-    return [...unconfirmed, ...this.staffCallItems].filter((item) => item.store_id === storeId);
+    const expired = Array.from(this.approvals.values())
+      .filter((item) => item.status === 'pending' && item.expiresAt <= new Date())
+      .map((item): StaffCallListItem => ({
+        id: item.id,
+        store_id: item.store_id,
+        source: 'expired_approval',
+        salla_order_id: null,
+        title: item.tool,
+        total_amount: null,
+        currency: null,
+        state: 'expired',
+        phone_enc: null,
+        first_name_enc: null,
+        created_at: item.created_at,
+        updated_at: item.expiresAt,
+      }));
+    return [...unconfirmed, ...expired].filter((item) => item.store_id === storeId);
   }
 
   /** @inheritdoc */
@@ -607,16 +625,16 @@ export class MemoryRepo implements Repo {
   /** @inheritdoc */
   async getPendingApprovals(storeId: number): Promise<PendingApproval[]> {
     return Array.from(this.approvals.values())
-      .filter((item) => item.store_id === storeId && item.status === 'pending')
+      .filter((item) => item.store_id === storeId && item.status === 'pending' && item.expiresAt > new Date())
       .map(
-        ({ status: _status, decidedBy: _decidedBy, ...approval }): PendingApproval =>
+        ({ status: _status, decidedBy: _decidedBy, expiresAt: _expiresAt, ...approval }): PendingApproval =>
           approval,
       );
   }
 
   /** @inheritdoc */
   async createActionRequest(req: NewActionRequest): Promise<void> {
-    const id = `req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    const id = randomUUID();
     this.approvals.set(id, {
       id,
       store_id: req.storeId,
@@ -624,8 +642,10 @@ export class MemoryRepo implements Repo {
       tool: req.tool,
       risk: req.risk,
       reason: `Agent '${req.agentId}' wants to run '${req.tool}'`,
+      input_enc: req.inputEnc,
       created_at: new Date(),
       status: 'pending',
+      expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
     });
   }
 
@@ -633,11 +653,14 @@ export class MemoryRepo implements Repo {
   async decideApproval(
     storeId: number,
     actionRequestId: string,
-    decision: 'approved' | 'rejected',
+    decision: ApprovalDecision,
     decidedBy: string,
   ): Promise<boolean> {
     const item = this.approvals.get(actionRequestId);
     if (!item || item.store_id !== storeId || item.status !== 'pending') {
+      return false;
+    }
+    if ((item.expiresAt <= new Date()) !== (decision === 'expired')) {
       return false;
     }
     item.status = decision;

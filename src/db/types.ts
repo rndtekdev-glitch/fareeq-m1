@@ -86,6 +86,8 @@ export interface CodFlowTransitionExtra {
   closed?: boolean;
 }
 
+export type ApprovalDecision = 'approved' | 'rejected' | 'expired';
+
 /** Input payload for creating a merchant approval request. */
 export interface NewActionRequest {
   storeId: number;
@@ -207,6 +209,8 @@ export interface PendingApproval {
   risk: string;
   /** Human-readable summary derived from the requesting agent and tool name. */
   reason: string;
+  /** Tool input encrypted with FieldCrypto. Rows from old versions may hold plain text. */
+  input_enc: string;
   created_at: Date;
 }
 
@@ -317,11 +321,14 @@ export interface Repo {
   /** Creates a new action request in the merchant approval queue. */
   createActionRequest(req: NewActionRequest): Promise<void>;
 
-  /** Records a merchant approval or rejection decision atomically inside a transaction. */
+  /**
+   * Records a decision once, in one transaction. `approved` and `rejected` need a request that is
+   * still open; `expired` dismisses one whose time has run out.
+   */
   decideApproval(
     storeId: number,
     actionRequestId: string,
-    decision: 'approved' | 'rejected',
+    decision: ApprovalDecision,
     decidedBy: string,
   ): Promise<boolean>;
 

@@ -17,10 +17,11 @@ Version 1 scope was approved by Awais on 2026-12-28. Item numbers are from [PLAN
 
 | Part | Now | Left to do |
 |---|---|---|
-| Approval queue | Decisions work | Nothing creates requests, and approved actions are not run (12, 13) |
+| Approval queue | Decisions work, with dashboard buttons | Nothing creates requests, and approved actions are not run (12, 13) |
 | Audit log | COD, tokens, handoff, approvals | Every agent action (12) |
 | Policy engine, tool registry, kill switch | Code only, **not connected** | Item 12 |
 | Dashboard login | Works with a stand-in for Salla | Live run (14) |
+| Live dashboard | Lists and buttons work with real database rows | Live run (14) |
 
 ## Version 2 (out of scope now)
 

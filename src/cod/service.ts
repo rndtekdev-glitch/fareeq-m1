@@ -1,4 +1,4 @@
-import type { Repo } from '../db/types.js';
+import type { CodFlowRow, Repo } from '../db/types.js';
 import { normalizePhone, type FieldCrypto } from '../lib/crypto.js';
 import type { Logger } from '../logger.js';
 import type { SallaClient } from '../salla/client.js';
@@ -24,6 +24,9 @@ export type CodOrderResult =
 
 /** Outcome returned by {@link CodService.onButtonReply}. */
 export type CodButtonReplyResult = 'confirmed' | 'cancel_requested' | 'ignored';
+
+/** What the customer decided about a COD order. */
+export type CodAnswer = 'confirmed' | 'cancel_requested';
 
 /** Inbound WhatsApp interactive button reply payload handled by {@link CodService}. */
 export interface CodButtonReplyInput {
@@ -244,27 +247,14 @@ export class CodService {
         }
       }
 
-      if (targetState === 'confirmed') {
-        await this.d.salla.addOrderTag(flow.storeId, flow.sallaOrderId, this.d.confirmedTag);
-        if (this.d.confirmedStatusSlug) {
-          await this.d.salla.updateOrderStatus(
-            flow.storeId,
-            flow.sallaOrderId,
-            this.d.confirmedStatusSlug,
-          );
-        }
-        await this.d.repo.markCodFlowSynced(flow.id);
-        await this.safeReply(reply.from, 'تم تأكيد طلبك، شكراً لك ✅');
-      } else {
-        // One Rule safety invariant: never cancel a Salla order automatically; tag for review only.
-        await this.d.salla.addOrderTag(
-          flow.storeId,
-          flow.sallaOrderId,
-          this.d.cancelRequestedTag,
-        );
-        await this.d.repo.markCodFlowSynced(flow.id);
-        await this.safeReply(reply.from, 'وصلنا طلب الإلغاء، وبيتواصل معك المتجر قريباً.');
-      }
+      const answer = targetState === 'confirmed' ? 'confirmed' : 'cancel_requested';
+      await this.sendAnswerToSalla(flow, answer);
+      await this.safeReply(
+        reply.from,
+        answer === 'confirmed'
+          ? 'تم تأكيد طلبك، شكراً لك ✅'
+          : 'وصلنا طلب الإلغاء، وبيتواصل معك المتجر قريباً.',
+      );
 
       await this.d.repo.audit({
         storeId: flow.storeId,
@@ -286,6 +276,52 @@ export class CodService {
       );
       throw err;
     }
+  }
+
+  /**
+   * Saves what staff heard on the phone for an order on the staff call list.
+   * If Salla fails, the order goes back on the list so that staff can try again.
+   */
+  async resolveByStaff(
+    storeId: number,
+    flowId: number,
+    answer: CodAnswer,
+    actor: string,
+  ): Promise<'saved' | 'not_on_list' | 'salla_failed'> {
+    const flow = await this.d.repo.getCodFlow(flowId);
+    if (!flow || flow.storeId !== storeId || flow.state !== 'unconfirmed') return 'not_on_list';
+    if (!(await this.d.repo.transitionCodFlow(flow.id, 'unconfirmed', answer, { closed: true }))) {
+      return 'not_on_list';
+    }
+    let result: 'saved' | 'salla_failed' = 'saved';
+    try {
+      await this.sendAnswerToSalla(flow, answer);
+    } catch (err: unknown) {
+      result = 'salla_failed';
+      await this.d.repo.transitionCodFlow(flow.id, answer, 'unconfirmed');
+      this.d.log.warn(
+        { flowId, storeId, errorName: err instanceof Error ? err.name : 'UnknownError' },
+        'staff answer not saved in Salla; order is back on the call list',
+      );
+    }
+    await this.d.repo.audit({
+      storeId,
+      actor,
+      action: `cod.staff_${answer}`,
+      target: `flow:${flow.id}`,
+      result: result === 'saved' ? 'ok' : result,
+    });
+    return result;
+  }
+
+  private async sendAnswerToSalla(flow: CodFlowRow, answer: CodAnswer): Promise<void> {
+    // One Rule safety invariant: never cancel a Salla order automatically; tag for review only.
+    const tag = answer === 'confirmed' ? this.d.confirmedTag : this.d.cancelRequestedTag;
+    await this.d.salla.addOrderTag(flow.storeId, flow.sallaOrderId, tag);
+    if (answer === 'confirmed' && this.d.confirmedStatusSlug) {
+      await this.d.salla.updateOrderStatus(flow.storeId, flow.sallaOrderId, this.d.confirmedStatusSlug);
+    }
+    await this.d.repo.markCodFlowSynced(flow.id);
   }
 
   private async safeReply(to: string, text: string): Promise<void> {

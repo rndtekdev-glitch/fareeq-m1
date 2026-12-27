@@ -37,7 +37,9 @@ const toggle = document.querySelector<HTMLButtonElement>('#agent-toggle')!;
 const agentState = document.querySelector<HTMLDivElement>('#agent-state')!;
 const staffPhoneInput = document.querySelector<HTMLInputElement>('#staff-phone')!;
 let currentHandoffs: Handoff[] = [];
-let selectedHandoffId: number | null = null;
+// The dashboard links to one conversation with ?handoff=<id>.
+let selectedHandoffId: number | null =
+  Number(new URLSearchParams(window.location.search).get('handoff')) || null;
 let agentEnabled = false;
 let pendingReplyId: string | null = null;
 

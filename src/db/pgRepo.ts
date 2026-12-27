@@ -6,6 +6,7 @@ import { createLogger, type Logger } from '../logger.js';
 import { HUMAN_HANDOFF_AGENT_ID, HUMAN_HANDOFF_AGENT_VERSION } from '../agents/handoff.js';
 import { THANK_YOU_AGENT_ID, THANK_YOU_AGENT_VERSION } from '../agents/templates.js';
 import type {
+  ApprovalDecision,
   AuditEntry,
   CodFlowRow,
   CodFlowTransitionExtra,
@@ -76,6 +77,7 @@ interface PgPendingApprovalRow {
   agent_id: string;
   tool: string;
   risk: string;
+  input_enc: Buffer;
   created_at: Date;
 }
 
@@ -473,7 +475,7 @@ export class PgRepo implements Repo {
   async getPendingApprovals(storeId: number): Promise<PendingApproval[]> {
     try {
       const result = await this.pool.query<PgPendingApprovalRow>(
-        `SELECT id::text as id, store_id, agent_id, tool, risk, created_at
+        `SELECT id::text as id, store_id, agent_id, tool, risk, input_enc, created_at
          FROM action_requests WHERE store_id = $1 AND status = 'pending' AND expires_at > now() ORDER BY created_at ASC`,
         [storeId],
       );
@@ -484,6 +486,7 @@ export class PgRepo implements Repo {
         tool: row.tool,
         risk: row.risk,
         reason: `Agent '${row.agent_id}' wants to run '${row.tool}'`,
+        input_enc: row.input_enc.toString('utf8'),
         created_at: row.created_at,
       }));
     } catch (err: unknown) {
@@ -515,14 +518,15 @@ export class PgRepo implements Repo {
     }
   }
 
-  async decideApproval(storeId: number, actionRequestId: string, decision: 'approved' | 'rejected', decidedBy: string): Promise<boolean> {
+  async decideApproval(storeId: number, actionRequestId: string, decision: ApprovalDecision, decidedBy: string): Promise<boolean> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       const result = await client.query<{ expires_at: Date }>(
         `UPDATE action_requests SET status = $1
-         WHERE id = $2 AND store_id = $3 AND status = 'pending' AND expires_at > now() RETURNING expires_at`,
-        [decision, actionRequestId, storeId],
+         WHERE id = $2 AND store_id = $3 AND status = 'pending' AND (expires_at <= now()) = $4
+         RETURNING expires_at`,
+        [decision, actionRequestId, storeId, decision === 'expired'],
       );
       const request = result.rows[0];
       if (!request) {
