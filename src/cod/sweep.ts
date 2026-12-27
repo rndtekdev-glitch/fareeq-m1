@@ -1,7 +1,8 @@
 import type { OpenCodFlow, Repo } from '../db/types.js';
 import type { FieldCrypto } from '../lib/crypto.js';
 import type { Logger } from '../logger.js';
-import { RecipientNotAllowedError, type WhatsAppClient } from '../whatsapp/client.js';
+import { ActionNotRunError, type ActionContext, type AgentActions } from '../core/actions.js';
+import { RecipientNotAllowedError, type CodButtonsMessage } from '../whatsapp/client.js';
 import { codManifest } from './manifest.js';
 import { nextState } from './stateMachine.js';
 
@@ -15,7 +16,7 @@ const RIYADH_OFFSET_HOURS = 3;
 export interface CodSweepDeps {
   repo: Repo;
   crypto: FieldCrypto;
-  wa: WhatsAppClient;
+  actions: AgentActions;
   log: Logger;
   reminderAfterMs: number;
   timeoutAfterMs: number;
@@ -95,27 +96,50 @@ async function sweepFlow(
     if (idleMs >= fullWaitMs) await timeOut(d, item, 'no_answer');
     return;
   }
-  await remind(d, item, d.crypto.decrypt(flow.phoneEnc));
+
+  const ctx: ActionContext = {
+    storeId: flow.storeId,
+    agentId: codManifest.id,
+    target: `flow:${flow.id}`,
+    shopperHash: flow.phoneHash ?? undefined,
+  };
+  const message: CodButtonsMessage = {
+    to: d.crypto.decrypt(flow.phoneEnc),
+    flowId: flow.id,
+    orderRef: flow.orderRef ?? flow.sallaOrderId,
+    totalText: flow.totalAmount !== null ? `${flow.totalAmount} ${flow.currency ?? ''}`.trim() : '-',
+    firstName: flow.firstNameEnc ? d.crypto.decrypt(flow.firstNameEnc) : null,
+    reminder: true,
+  };
+  // Kill switch or limit: keep waiting, so that a short stop does not cost the reminder.
+  if (!(await d.actions.canSendCodButtons(ctx, message))) {
+    if (idleMs >= fullWaitMs) await timeOut(d, item, 'no_answer');
+    return;
+  }
+  await remind(d, item, ctx, message);
 }
 
-async function remind(d: CodSweepDeps, { flow }: OpenCodFlow, phone: string): Promise<void> {
+async function remind(
+  d: CodSweepDeps,
+  { flow }: OpenCodFlow,
+  ctx: ActionContext,
+  message: CodButtonsMessage,
+): Promise<void> {
   const reminded = nextState(flow.state, 'reminder_sent');
   // Saved before sending: a crash can skip a reminder but can never send it twice.
   if (!reminded || !(await d.repo.transitionCodFlow(flow.id, flow.state, reminded))) return;
 
   let result = 'ok';
   try {
-    await d.wa.sendCodConfirmation({
-      to: phone,
-      flowId: flow.id,
-      orderRef: flow.orderRef ?? flow.sallaOrderId,
-      totalText: flow.totalAmount !== null ? `${flow.totalAmount} ${flow.currency ?? ''}`.trim() : '-',
-      firstName: flow.firstNameEnc ? d.crypto.decrypt(flow.firstNameEnc) : null,
-      reminder: true,
-    });
+    await d.actions.sendCodButtons(ctx, message);
   } catch (err: unknown) {
     // Not sent again. The timeout still brings the order to staff.
-    result = err instanceof RecipientNotAllowedError ? 'blocked_by_allowlist' : 'send_failed';
+    result =
+      err instanceof RecipientNotAllowedError
+        ? 'blocked_by_allowlist'
+        : err instanceof ActionNotRunError
+          ? err.reason
+          : 'send_failed';
   }
   await d.repo.audit({
     storeId: flow.storeId,

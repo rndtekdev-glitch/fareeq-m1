@@ -12,9 +12,14 @@
 - Live dashboard: approvals, staff call list and customer conversations, in English and Arabic. It refreshes every 30 seconds.
 - Dashboard buttons: approve, reject, confirmed, wants to cancel, dismiss, claim, open.
 - The staff call list shows the customer's name, phone and order amount to signed-in staff.
+- One gate for every agent action (`src/core/actions.ts`). It checks the kill switches, the store, the agent's rules and its limits, and writes one audit row.
+- Kill switch command for everything, one store or one agent: `npm run kill-switch`. It works at once.
+- Limits: messages we start per shopper per day, and actions per agent per hour.
+- An answer given while Fareeq is stopped is saved, and Salla is told later (checked every 30 minutes, for up to 7 days).
+- Audit rows for agent on/off and agent settings changes.
 - `npm run dev:login` prints a dashboard link for local work.
-- New settings: `SALLA_APP_ID` (**needed for login**), `COD_REMINDER_AFTER_MINUTES`, `COD_TIMEOUT_AFTER_MINUTES`.
-- Migrations 007, 008 and 009. **Run `npm run migrate` before starting this version.**
+- New settings: `SALLA_APP_ID` (**needed for login**), `COD_REMINDER_AFTER_MINUTES`, `COD_TIMEOUT_AFTER_MINUTES`, `COD_MESSAGES_PER_SHOPPER_PER_DAY`.
+- Migrations 007, 008, 009 and 010. **Run `npm run migrate` before starting this version.**
 
 ### Fixed
 - Dashboard reads the correct store.
@@ -26,6 +31,7 @@
 - `npm start` exists again.
 
 ### Security
+- The app does not start if `COD_CONFIRMED_STATUS_SLUG` would cancel, refund or delete an order.
 - The fixed `demo-token` is gone. Junk, changed and expired sessions are refused.
 - Other websites can no longer call the API from a browser (no CORS headers).
 - Handoffs, approvals and logins record the real Salla user.
@@ -36,6 +42,9 @@
 - Fake sales numbers in voice replies, the made-up phone number, and invented staff list data.
 
 ### Known limits
+- No current agent step needs approval, so the approval list stays empty until AI suggestions arrive (item 15).
+- Shopper opt-out is not stored yet, and Salla permissions are not checked before a call (Salla refuses it instead).
+- A COD order that arrives during a stop is not messaged later. It goes to the staff call list.
 - Approve only saves the decision. Fareeq does not run approved actions yet (item 13).
 - The live lists are a script added to the built dashboard, because its Next.js source is not in this repo.
 - Login is tested with a stand-in for Salla, not yet inside the real Salla dashboard.

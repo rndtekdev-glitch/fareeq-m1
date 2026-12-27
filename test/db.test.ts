@@ -31,6 +31,7 @@ describe.skipIf(!url)('Postgres integration', () => {
       '007_reliability_and_approvals.sql',
       '008_release_demo_handoffs.sql',
       '009_cod_open_flows_index.sql',
+      '010_agent_action_audit.sql',
     ]);
     expect(await migrate(pool)).toEqual([]); // second run applies nothing
   });
@@ -176,7 +177,7 @@ describe.skipIf(!url)('Postgres integration', () => {
     const queue = new InlineQueue();
     const svc = buildServices(cfg, repo, silentLog(), queue, { fetchFn: ff.fn, sleep: async () => {} });
     queue.setHandler(svc.handler);
-    const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa, svc.cod);
+    const app = await buildApp(cfg, repo, queue, silentLog(), svc);
     const store = await repo.upsertStore(DEMO);
     const headers = staffHeaders();
     const post = (path: string, payload: object = {}) =>
@@ -311,6 +312,56 @@ describe.skipIf(!url)('Postgres integration', () => {
     expect(await repo.getStaffCallList(store.id)).toMatchObject([{ source: 'cod_flow', salla_order_id: 's2' }]);
     await repo.setStoreStatus(store.id, 'uninstalled');
     expect(await mine(soon)).toHaveLength(0);
+  });
+
+  it('stops at each kill switch, counts usage and audits every action', async () => {
+    const repo = new PgRepo(pool);
+    const calls: string[] = [];
+    const http = { fetchFn: (async (u: any) => { calls.push(String(u)); return json({ messages: [{ id: 'w' }] }); }) as typeof fetch, sleep: async () => {} };
+    const svc = buildServices(testConfig(), repo, silentLog(), new InlineQueue(), http);
+    const store = await repo.upsertStore('gate-test');
+    const ctx = { storeId: store.id, agentId: 'l1-thank-you', target: 'order:1', shopperHash: 'h1' };
+    const send = (over = {}) => svc.actions.sendText({ ...ctx, ...over }, PHONE, 'hi');
+
+    for (const [scope, target] of [['global', null], ['store', String(store.id)], ['agent', 'l1-thank-you']] as const) {
+      await repo.setKillSwitch(scope, target, true, 'test', 'drill');
+      await repo.setKillSwitch(scope, target, true, 'test', 'drill twice');
+      expect(await repo.listKillSwitches()).toEqual([{ scope, targetId: target, setBy: 'test', reason: 'drill twice' }]);
+      await expect(send()).rejects.toMatchObject({ reason: 'killed' });
+      await repo.setKillSwitch(scope, target, false, 'test', null);
+    }
+    expect(calls).toHaveLength(0);
+
+    // Five at the same time, limit three: the lock keeps the count right.
+    const results = await Promise.allSettled([1, 2, 3, 4, 5].map(() => send()));
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(3);
+    expect(calls).toHaveLength(3);
+    await send({ shopperHash: 'h2' });
+
+    const rows = (await pool.query(`SELECT decision, reason, result, count(*)::int AS n FROM audit_log WHERE store_id = $1 AND action = 'agent.action' AND tool = 'whatsapp.send_text' GROUP BY 1,2,3 ORDER BY 1,2`, [store.id])).rows;
+    expect(rows).toEqual([
+      { decision: 'refuse', reason: 'killed', result: 'refused', n: 3 },
+      { decision: 'refuse', reason: 'limit_reached', result: 'refused', n: 2 },
+      { decision: 'run', reason: 'allowed', result: 'ok', n: 4 },
+    ]);
+    expect((await pool.query('SELECT agent_id, actions, messages FROM agent_usage WHERE store_id = $1', [store.id])).rows)
+      .toEqual([{ agent_id: 'l1-thank-you', actions: 4, messages: 4 }]);
+    expect((await pool.query(`SELECT count(*)::int AS n FROM audit_log WHERE action = 'kill_switch.set'`)).rows).toEqual([{ n: 9 }]);
+  });
+
+  it('lists saved answers that Salla does not have yet', async () => {
+    const repo = new PgRepo(pool);
+    const store = await repo.upsertStore('resend-test');
+    const add = async (order: string, state: 'awaiting' | 'confirmed') =>
+      (await repo.createCodFlow({ storeId: store.id, sallaOrderId: order, orderRef: order, totalAmount: 10, currency: 'SAR', state, phoneEnc: 'x', phoneHash: 'h', firstNameEnc: null, deleteAfter: null }))!.id;
+    const answered = await add('u1', 'confirmed');
+    await add('u2', 'awaiting');
+    const list = async (idle: number, since: number) =>
+      (await repo.listUnsyncedCodFlows(new Date(Date.now() + idle), new Date(Date.now() - since))).filter((f) => f.storeId === store.id).map((f) => f.id);
+    expect(await list(60_000, 60_000)).toEqual([answered]);
+    expect(await list(-60_000, 600_000)).toEqual([]);
+    await repo.markCodFlowSynced(answered);
+    expect(await list(60_000, 60_000)).toEqual([]);
   });
 
   it('puts handoffs of the old demo account back in the queue', async () => {

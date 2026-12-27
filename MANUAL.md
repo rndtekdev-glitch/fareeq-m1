@@ -110,6 +110,7 @@ Useful npm scripts:
 | `npm run start:worker` | Start the compiled worker |
 | `npm test` | Run unit tests |
 | `npm run typecheck` | Type-check without emitting files |
+| `npm run kill-switch -- status` | Show or change the emergency stop (section 8.1) |
 
 Migrations currently in the repo:
 
@@ -122,6 +123,7 @@ Migrations currently in the repo:
 7. `migrations/007_reliability_and_approvals.sql`
 8. `migrations/008_release_demo_handoffs.sql`
 9. `migrations/009_cod_open_flows_index.sql`
+10. `migrations/010_agent_action_audit.sql`
 
 ---
 
@@ -515,7 +517,7 @@ The Railway `DATABASE_URL` is usually an internal hostname, so `railway run npm 
 node dist/db/migrate.js
 ```
 
-Confirm `001` to `009` are applied. Migrate before starting the new version.
+Confirm `001` to `010` are applied. Migrate before starting the new version.
 
 ### 6.8 Deploy the worker
 
@@ -581,13 +583,42 @@ flowchart LR
 | Webhooks never arrive locally | `cloudflared` is running, and Salla/Meta use the current tunnel URL. |
 | Webhook returns 401 | `SALLA_WEBHOOK_SECRET` or `META_APP_SECRET` does not match the portal. |
 | Events ignored | `DEMO_STORE_ID` does not match the store that sent the webhook. |
-| No WhatsApp message | Worker is running, the phone is on the allowlist and Meta test list, and `WA_ACCESS_TOKEN` has not expired. |
+| No WhatsApp message | Kill switch is off (`npm run kill-switch -- status`), worker is running, the phone is on the allowlist and Meta test list, and `WA_ACCESS_TOKEN` has not expired. |
 | Salla tag not written | App has `orders.read_write`, and the store token was saved after install. |
 | Store token missing after install | Check API logs for `app.store.authorize`, then uninstall and reinstall on the demo store. |
 | Checkout fails on the demo store | Enable cash on delivery and shipping rates. |
 | Dashboard shows 0 | Older versions looked up the wrong store id. Deploy a version that includes `build/v1`. |
 | Railway build fails with no start command | `package.json` must contain `"start": "node dist/api.js"`. |
 | Railway API starts then crashes | A required Railway variable is missing, or migrations have not been run. |
+
+### 8.1 Emergency stop (kill switch)
+
+The command changes the database in `DATABASE_URL`. It works at once, without a restart.
+
+```bash
+npm run kill-switch -- status
+npm run kill-switch -- on global "wrong messages going out"
+npm run kill-switch -- on store <Salla merchant id> "why"
+npm run kill-switch -- on agent r1-cod-confirmation "why"
+npm run kill-switch -- off global
+```
+
+On Railway, SSH into the API service and use `node dist/tools/killSwitch.js on global "why"`.
+
+While it is on:
+
+- No WhatsApp message and no Salla change goes out. A global or store stop also stops staff replies and call-list answers. An agent stop does not stop staff.
+- Webhooks are still saved. Shopper answers are saved, and Salla gets them after the stop ends.
+- COD orders that arrive during the stop go to the staff call list after the normal waiting time.
+
+To see what agents did:
+
+```sql
+SELECT created_at, actor, agent_id, tool, target, decision, reason, result
+FROM audit_log WHERE action = 'agent.action' ORDER BY id DESC LIMIT 50;
+```
+
+`result` is `ok`, `failed`, `refused` or `waiting_for_approval`. `started` means the app stopped before it saved the result, so check whether the message arrived.
 
 ---
 

@@ -17,7 +17,7 @@ async function setup(reply: () => Response | Promise<Response> = accepted, env: 
   const queue = new InlineQueue();
   const http = { fetchFn: ff.fn, sleep: async () => {} };
   const svc = buildServices(cfg, repo, silentLog(), queue, http);
-  const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa, svc.cod, http);
+  const app = await buildApp(cfg, repo, queue, silentLog(), svc, http);
   const store = await repo.upsertStore(DEMO);
   const login = (payload: object = { token: 'em_tok_1' }) =>
     app.inject({ method: 'POST', url: '/app-api/v1/session', payload });

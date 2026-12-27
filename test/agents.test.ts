@@ -36,7 +36,7 @@ async function setup() {
   const queue = new InlineQueue();
   const svc = buildServices(cfg, repo, silentLog(), queue, { fetchFn: ff.fn, sleep: async () => {} });
   queue.setHandler(svc.handler);
-  const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa, svc.cod);
+  const app = await buildApp(cfg, repo, queue, silentLog(), svc);
   const store = await repo.upsertStore(DEMO);
   const postMeta = (message: object) => {
     const raw = JSON.stringify({ entry: [{ changes: [{ value: { messages: [{ from: PHONE, ...message }] } }] }] });

@@ -20,9 +20,7 @@ async function startApiServer(): Promise<void> {
       repo,
       queue,
       log,
-      services.crypto,
-      services.wa,
-      services.cod,
+      services,
     );
 
     await app.listen({ port: cfg.PORT, host: '0.0.0.0' });

@@ -1,3 +1,4 @@
+import { FORBIDDEN_STATUS } from './core/actions.js';
 import 'dotenv/config';
 import { z } from 'zod';
 
@@ -28,7 +29,12 @@ const envSchema = z.object({
   SALLA_INTROSPECT_URL: z.string().url().default('https://api.salla.dev/exchange-authority/v1/introspect'),
   COD_CONFIRMED_TAG: z.string().default('COD-confirmed'),
   COD_CANCEL_REQUESTED_TAG: z.string().default('COD-cancel-requested'),
-  COD_CONFIRMED_STATUS_SLUG: z.string().default(''),
+  COD_CONFIRMED_STATUS_SLUG: z
+    .string()
+    .refine((slug) => !FORBIDDEN_STATUS.test(slug), 'must not cancel, refund or delete an order')
+    .default(''),
+  /** COD messages we start with one shopper in 24 hours: first message plus reminders. */
+  COD_MESSAGES_PER_SHOPPER_PER_DAY: z.coerce.number().int().min(1).max(100).default(3),
   /** Minutes without an answer before the one reminder. */
   COD_REMINDER_AFTER_MINUTES: z.coerce.number().int().min(1).max(720).default(120),
   /** Minutes after the reminder before the order goes to the staff call list. */

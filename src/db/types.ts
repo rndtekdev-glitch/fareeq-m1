@@ -1,3 +1,5 @@
+import type { KillSwitchState } from '../core/killswitch.js';
+import type { DecisionResult } from '../core/policy.js';
 import type { CodState } from '../cod/stateMachine.js';
 
 /** Webhook source system identifier. */
@@ -107,6 +109,34 @@ export interface AuditEntry {
   action: string;
   target?: string;
   result: string;
+}
+
+/** What the action gate needs to know before it decides. */
+export interface ActionState {
+  storeStatus: string;
+  killed: KillSwitchState;
+  runsLastHour: number;
+  messagesToShopper: number;
+}
+
+/** One agent action, as written to the audit log. */
+export interface NewAgentAction {
+  storeId: number;
+  agentId: string;
+  actor: string;
+  tool: string;
+  target: string | null;
+  shopperHash: string | null;
+}
+
+export type KillSwitchScope = 'global' | 'store' | 'agent';
+
+export interface KillSwitchRow {
+  scope: KillSwitchScope;
+  /** Internal store ID, or agent ID. `null` for `global`. */
+  targetId: string | null;
+  setBy: string;
+  reason: string | null;
 }
 
 /** Scoped transactional token accessor passed to {@link Repo.withStoreLock} callbacks. */
@@ -331,6 +361,34 @@ export interface Repo {
     decision: ApprovalDecision,
     decidedBy: string,
   ): Promise<boolean>;
+
+  /** Reads kill switches, store status and usage without changing anything. */
+  getActionState(storeId: number, agentId: string, shopperHash: string | null): Promise<ActionState>;
+  /**
+   * Decides on an action and writes its audit row in one step, one action at a time per store,
+   * so that parallel jobs cannot go over a limit. An allowed action starts as `started`.
+   */
+  beginAction(
+    action: NewAgentAction,
+    evaluate: (state: ActionState) => DecisionResult,
+  ): Promise<{ auditId: number; decision: DecisionResult }>;
+  /** Sets the final result of a `started` action, once, and adds it to the monthly usage. */
+  finishAction(auditId: number, result: 'ok' | 'failed'): Promise<void>;
+  setKillSwitch(
+    scope: KillSwitchScope,
+    targetId: string | null,
+    on: boolean,
+    setBy: string,
+    reason: string | null,
+  ): Promise<void>;
+  /** Lists the switches that are on. */
+  listKillSwitches(): Promise<KillSwitchRow[]>;
+  /**
+   * Answered COD orders that Salla does not know about, unchanged since `idleSince`.
+   * At most 50 random ones, so that orders which keep failing cannot block the rest or use up
+   * the hourly limit.
+   */
+  listUnsyncedCodFlows(idleSince: Date, notBefore: Date): Promise<CodFlowRow[]>;
 
   /** Appends an entry to the immutable store audit log. */
   audit(entry: AuditEntry): Promise<void>;

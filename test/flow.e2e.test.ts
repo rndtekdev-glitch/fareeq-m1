@@ -18,7 +18,7 @@ async function setup(cfgOver: Record<string, string> = {}, logOverride?: ReturnT
   const queue = new InlineQueue();
   const svc = buildServices(cfg, repo, log, queue, { fetchFn: ff.fn, sleep: async () => {} });
   queue.setHandler(svc.handler);
-  const app = await buildApp(cfg, repo, queue, log, svc.crypto, svc.wa, svc.cod);
+  const app = await buildApp(cfg, repo, queue, log, svc);
   const postSalla = (body: unknown, sig?: string) => {
     const raw = JSON.stringify(body);
     return app.inject({ method: 'POST', url: '/webhooks/salla', payload: raw, headers: { 'content-type': 'application/json', 'x-salla-signature': sig ?? sallaSig(raw), 'x-salla-security-strategy': 'Signature' } });

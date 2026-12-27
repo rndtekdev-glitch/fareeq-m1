@@ -21,6 +21,7 @@
     "test:watch": "vitest",
     "test:db": "vitest run test/db.test.ts",
     "verify:fields": "tsx src/tools/fieldReport.ts",
+    "kill-switch": "tsx src/tools/killSwitch.ts",
     "dev:login": "tsx src/tools/devLogin.ts",
     "db:up": "docker compose up -d db"
   },

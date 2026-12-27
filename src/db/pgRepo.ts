@@ -5,8 +5,13 @@ import { KeyedMutex } from '../lib/mutex.js';
 import { createLogger, type Logger } from '../logger.js';
 import { HUMAN_HANDOFF_AGENT_ID, HUMAN_HANDOFF_AGENT_VERSION } from '../agents/handoff.js';
 import { THANK_YOU_AGENT_ID, THANK_YOU_AGENT_VERSION } from '../agents/templates.js';
+import type { DecisionResult } from '../core/policy.js';
 import type {
+  ActionState,
   ApprovalDecision,
+  KillSwitchRow,
+  KillSwitchScope,
+  NewAgentAction,
   AuditEntry,
   CodFlowRow,
   CodFlowTransitionExtra,
@@ -993,6 +998,153 @@ export class PgRepo implements Repo {
       );
     } catch (err: unknown) {
       this.logError('setHandoffStaffPhoneEnc', err, { storeId });
+      throw err;
+    }
+  }
+
+  async getActionState(storeId: number, agentId: string, shopperHash: string | null): Promise<ActionState> {
+    try {
+      return await this.readActionState(this.pool, storeId, agentId, shopperHash);
+    } catch (err: unknown) {
+      this.logError('getActionState', err, { storeId, agentId });
+      throw err;
+    }
+  }
+
+  private async readActionState(
+    db: QueryExecutor,
+    storeId: number,
+    agentId: string,
+    shopperHash: string | null,
+  ): Promise<ActionState> {
+    const result = await db.query<{
+      status: string | null;
+      global: boolean;
+      store: boolean;
+      agent: boolean;
+      runs: number;
+      messages: number;
+    }>(
+      `SELECT (SELECT status FROM stores WHERE id = $1) AS status,
+         EXISTS (SELECT 1 FROM kill_switches WHERE is_on AND scope = 'global') AS global,
+         EXISTS (SELECT 1 FROM kill_switches WHERE is_on AND scope = 'store' AND target_id = $1::bigint::text) AS store,
+         EXISTS (SELECT 1 FROM kill_switches WHERE is_on AND scope = 'agent' AND target_id = $2) AS agent,
+         (SELECT count(*)::int FROM audit_log
+           WHERE store_id = $1 AND agent_id = $2 AND decision = 'run'
+             AND created_at > now() - interval '1 hour') AS runs,
+         (SELECT count(*)::int FROM audit_log
+           WHERE store_id = $1 AND agent_id = $2 AND decision = 'run' AND shopper_hash = $3
+             AND result <> 'failed' AND created_at > now() - interval '24 hours') AS messages`,
+      [storeId, agentId, shopperHash],
+    );
+    const row = result.rows[0]!;
+    return {
+      storeStatus: row.status ?? 'unknown',
+      killed: { global: row.global, store: row.store, agent: row.agent },
+      runsLastHour: row.runs,
+      messagesToShopper: row.messages,
+    };
+  }
+
+  async beginAction(
+    action: NewAgentAction,
+    evaluate: (state: ActionState) => DecisionResult,
+  ): Promise<{ auditId: number; decision: DecisionResult }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('agent-action:' || $1::text, 0))", [action.storeId]);
+      const state = await this.readActionState(client, action.storeId, action.agentId, action.shopperHash);
+      const decision = evaluate(state);
+      const result = { run: 'started', approve: 'waiting_for_approval', refuse: 'refused' }[decision.decision];
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO audit_log (store_id, actor, action, target, result, agent_id, tool, decision, reason, shopper_hash)
+         VALUES ($1, $2, 'agent.action', $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+        [action.storeId, action.actor, action.target, result, action.agentId, action.tool, decision.decision, decision.reason, action.shopperHash],
+      );
+      await client.query('COMMIT');
+      return { auditId: Number(inserted.rows[0]!.id), decision };
+    } catch (err: unknown) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      this.logError('beginAction', err, { storeId: action.storeId, tool: action.tool });
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async finishAction(auditId: number, result: 'ok' | 'failed'): Promise<void> {
+    try {
+      await this.pool.query(
+        `WITH done AS (
+           UPDATE audit_log SET result = $2 WHERE id = $1 AND result = 'started'
+           RETURNING store_id, agent_id, tool
+         )
+         INSERT INTO agent_usage (store_id, agent_id, month, actions, messages)
+         SELECT store_id, agent_id, to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM'), 1,
+           CASE WHEN tool LIKE 'whatsapp.%' THEN 1 ELSE 0 END
+         FROM done WHERE $2 = 'ok'
+         ON CONFLICT (store_id, agent_id, month) DO UPDATE SET
+           actions = agent_usage.actions + EXCLUDED.actions,
+           messages = agent_usage.messages + EXCLUDED.messages`,
+        [auditId, result],
+      );
+    } catch (err: unknown) {
+      this.logError('finishAction', err, { auditId });
+      throw err;
+    }
+  }
+
+  async setKillSwitch(
+    scope: KillSwitchScope,
+    targetId: string | null,
+    on: boolean,
+    setBy: string,
+    reason: string | null,
+  ): Promise<void> {
+    try {
+      await this.pool.query(
+        `WITH changed AS (
+           INSERT INTO kill_switches (scope, target_id, is_on, set_by, reason) VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (scope, COALESCE(target_id, '')) DO UPDATE SET
+             is_on = EXCLUDED.is_on, set_by = EXCLUDED.set_by, reason = EXCLUDED.reason, updated_at = now()
+           RETURNING 1
+         )
+         INSERT INTO audit_log (store_id, actor, action, target, result, reason)
+         SELECT CASE WHEN $1 = 'store' THEN $2::bigint END, $4, 'kill_switch.set',
+           concat_ws(':', $1, $2), CASE WHEN $3 THEN 'on' ELSE 'off' END, $5 FROM changed`,
+        [scope, targetId, on, setBy, reason],
+      );
+    } catch (err: unknown) {
+      this.logError('setKillSwitch', err, { scope, on });
+      throw err;
+    }
+  }
+
+  async listKillSwitches(): Promise<KillSwitchRow[]> {
+    try {
+      const result = await this.pool.query<{ scope: KillSwitchScope; target_id: string | null; set_by: string; reason: string | null }>(
+        'SELECT scope, target_id, set_by, reason FROM kill_switches WHERE is_on ORDER BY scope, target_id',
+      );
+      return result.rows.map((row) => ({ scope: row.scope, targetId: row.target_id, setBy: row.set_by, reason: row.reason }));
+    } catch (err: unknown) {
+      this.logError('listKillSwitches', err, {});
+      throw err;
+    }
+  }
+
+  async listUnsyncedCodFlows(idleSince: Date, notBefore: Date): Promise<CodFlowRow[]> {
+    try {
+      const result = await this.pool.query<PgCodFlowRow>(
+        `SELECT f.* FROM cod_flows f JOIN stores s ON s.id = f.store_id AND s.status = 'active'
+         WHERE f.state IN ('confirmed', 'cancel_requested') AND f.salla_synced_at IS NULL
+           AND f.updated_at BETWEEN $2 AND $1
+         ORDER BY random() LIMIT 50`,
+        [idleSince, notBefore],
+      );
+      return result.rows.map(toFlow);
+    } catch (err: unknown) {
+      this.logError('listUnsyncedCodFlows', err, {});
       throw err;
     }
   }

@@ -10,7 +10,7 @@ item,section,title,status,evidence,notes
 9,b,Remove fake data; merchant id in logs,done,test/reliability.test.ts,
 10,c,COD reminder and timeout,done,test/cod-sweep.test.ts; test/db.test.ts; real worker run on local Postgres,Not yet run with live WhatsApp (item 14)
 11,c,Live dashboard with buttons,done,test/dashboard.test.ts; test/db.test.ts; browser check with real Postgres rows,Script added to the built page (src/ui/live-panels.ts); Next.js source still missing. Not yet run inside real Salla (item 14)
-12,c,"Connect policy engine, kill switch, limits, audit",todo,,
+12,c,"Connect policy engine, kill switch, limits, audit",done,test/actions.test.ts; test/db.test.ts; kill switch command run on local Postgres,Not yet run with live WhatsApp or Salla (item 14). Opt-out not stored yet
 13,c,Run approved actions once,todo,,
 14,c,Live run on the demo store,todo,,Needs a fresh Meta token and test phones
 15,d,Claude API for intent and replies,todo,,Needs a Claude API key

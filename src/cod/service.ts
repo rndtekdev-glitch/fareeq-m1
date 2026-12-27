@@ -1,17 +1,18 @@
 import type { CodFlowRow, Repo } from '../db/types.js';
 import { normalizePhone, type FieldCrypto } from '../lib/crypto.js';
+import { ActionNotRunError, type AgentActions } from '../core/actions.js';
 import type { Logger } from '../logger.js';
-import type { SallaClient } from '../salla/client.js';
 import { readCodOrder } from '../salla/payload.js';
 import {
   parseButtonId,
   RecipientNotAllowedError,
-  type WhatsAppClient,
 } from '../whatsapp/client.js';
+import { codManifest } from './manifest.js';
 import { nextState } from './stateMachine.js';
 
 const MS_PER_DAY = 24 * 3600 * 1000;
 const DEFAULT_RETENTION_DAYS = 90;
+const RESEND_AFTER_MS = 15 * 60 * 1000;
 
 /** Outcome returned by {@link CodService.onOrderCreated}. */
 export type CodOrderResult =
@@ -20,7 +21,9 @@ export type CodOrderResult =
   | 'duplicate'
   | 'no_phone'
   | 'unreadable'
-  | 'not_allowed';
+  | 'not_allowed'
+  /** Kill switch or limit. The order reaches the staff call list after the timeout. */
+  | 'not_sent';
 
 /** Outcome returned by {@link CodService.onButtonReply}. */
 export type CodButtonReplyResult = 'confirmed' | 'cancel_requested' | 'ignored';
@@ -40,8 +43,7 @@ export interface CodButtonReplyInput {
 export interface CodServiceDeps {
   repo: Repo;
   crypto: FieldCrypto;
-  salla: SallaClient;
-  wa: WhatsAppClient;
+  actions: AgentActions;
   log: Logger;
   confirmedTag: string;
   cancelRequestedTag: string;
@@ -134,7 +136,12 @@ export class CodService {
     }
 
     try {
-      const waId = await this.d.wa.sendCodConfirmation({
+      const waId = await this.d.actions.sendCodButtons({
+        storeId,
+        agentId: codManifest.id,
+        target: `flow:${flow.id}`,
+        shopperHash: this.d.crypto.hashPhone(phone),
+      }, {
         to: phone,
         flowId: flow.id,
         orderRef: order.orderRef ?? order.orderId,
@@ -164,6 +171,7 @@ export class CodService {
       return 'started';
     } catch (err: unknown) {
       const notAllowed = err instanceof RecipientNotAllowedError;
+      const notRun = err instanceof ActionNotRunError;
       try {
         // Only a blocked number is final. Other failures stay `new` so the job retry sends again.
         if (notAllowed) {
@@ -174,7 +182,7 @@ export class CodService {
           actor: 'agent',
           action: 'cod.send_confirmation',
           target: `flow:${flow.id}`,
-          result: notAllowed ? 'blocked_by_allowlist' : 'send_failed',
+          result: notAllowed ? 'blocked_by_allowlist' : notRun ? err.reason : 'send_failed',
         });
       } catch (auditErr: unknown) {
         this.d.log.error(
@@ -189,7 +197,7 @@ export class CodService {
       this.d.log.warn(
         {
           flowId: flow.id,
-          reason: notAllowed ? 'allowlist' : 'send_failed',
+          reason: notAllowed ? 'allowlist' : notRun ? err.reason : 'send_failed',
         },
         'cod confirmation not sent',
       );
@@ -197,6 +205,8 @@ export class CodService {
       if (notAllowed) {
         return 'not_allowed';
       }
+      // Trying again in a few seconds would not help.
+      if (notRun) return 'not_sent';
       throw err;
     }
   }
@@ -248,8 +258,16 @@ export class CodService {
       }
 
       const answer = targetState === 'confirmed' ? 'confirmed' : 'cancel_requested';
-      await this.sendAnswerToSalla(flow, answer);
+      try {
+        await this.sendAnswerToSalla(flow, answer);
+      } catch (err: unknown) {
+        if (!(err instanceof ActionNotRunError)) throw err;
+        // The answer is saved. resendAnswers() tells Salla once actions are allowed again.
+        this.d.log.warn({ flowId: flow.id, reason: err.reason }, 'cod answer saved but not sent to salla yet');
+        return answer;
+      }
       await this.safeReply(
+        flow,
         reply.from,
         answer === 'confirmed'
           ? 'تم تأكيد طلبك، شكراً لك ✅'
@@ -287,17 +305,17 @@ export class CodService {
     flowId: number,
     answer: CodAnswer,
     actor: string,
-  ): Promise<'saved' | 'not_on_list' | 'salla_failed'> {
+  ): Promise<'saved' | 'not_on_list' | 'salla_failed' | 'stopped'> {
     const flow = await this.d.repo.getCodFlow(flowId);
     if (!flow || flow.storeId !== storeId || flow.state !== 'unconfirmed') return 'not_on_list';
     if (!(await this.d.repo.transitionCodFlow(flow.id, 'unconfirmed', answer, { closed: true }))) {
       return 'not_on_list';
     }
-    let result: 'saved' | 'salla_failed' = 'saved';
+    let result: 'saved' | 'salla_failed' | 'stopped' = 'saved';
     try {
-      await this.sendAnswerToSalla(flow, answer);
+      await this.sendAnswerToSalla(flow, answer, actor);
     } catch (err: unknown) {
-      result = 'salla_failed';
+      result = err instanceof ActionNotRunError ? 'stopped' : 'salla_failed';
       await this.d.repo.transitionCodFlow(flow.id, answer, 'unconfirmed');
       this.d.log.warn(
         { flowId, storeId, errorName: err instanceof Error ? err.name : 'UnknownError' },
@@ -314,19 +332,48 @@ export class CodService {
     return result;
   }
 
-  private async sendAnswerToSalla(flow: CodFlowRow, answer: CodAnswer): Promise<void> {
+  private async sendAnswerToSalla(flow: CodFlowRow, answer: CodAnswer, staff?: string): Promise<void> {
+    const ctx = { storeId: flow.storeId, agentId: codManifest.id, target: `flow:${flow.id}`, staff };
     // One Rule safety invariant: never cancel a Salla order automatically; tag for review only.
     const tag = answer === 'confirmed' ? this.d.confirmedTag : this.d.cancelRequestedTag;
-    await this.d.salla.addOrderTag(flow.storeId, flow.sallaOrderId, tag);
+    await this.d.actions.addOrderTag(ctx, flow.sallaOrderId, tag);
     if (answer === 'confirmed' && this.d.confirmedStatusSlug) {
-      await this.d.salla.updateOrderStatus(flow.storeId, flow.sallaOrderId, this.d.confirmedStatusSlug);
+      await this.d.actions.markOrderConfirmed(ctx, flow.sallaOrderId, this.d.confirmedStatusSlug);
     }
     await this.d.repo.markCodFlowSynced(flow.id);
   }
 
-  private async safeReply(to: string, text: string): Promise<void> {
+  /**
+   * Tells Salla about saved answers it does not know yet, for example after a kill switch or a
+   * long Salla outage. Waits until the normal job retries are over, and gives up after 7 days.
+   */
+  async resendAnswers(now: Date = new Date()): Promise<void> {
+    const flows = await this.d.repo.listUnsyncedCodFlows(
+      new Date(now.getTime() - RESEND_AFTER_MS),
+      new Date(now.getTime() - 7 * MS_PER_DAY),
+    );
+    for (const flow of flows) {
+      try {
+        // Asked first, so that a switched-off agent does not fill the audit log.
+        if (!(await this.d.actions.isRunning(flow.storeId, codManifest.id))) continue;
+        await this.sendAnswerToSalla(flow, flow.state === 'confirmed' ? 'confirmed' : 'cancel_requested');
+        this.d.log.info({ flowId: flow.id, storeId: flow.storeId }, 'saved cod answer sent to salla');
+      } catch (err: unknown) {
+        this.d.log.warn(
+          { flowId: flow.id, storeId: flow.storeId, errorName: err instanceof Error ? err.name : 'UnknownError' },
+          'saved cod answer still not in salla',
+        );
+      }
+    }
+  }
+
+  private async safeReply(flow: CodFlowRow, to: string, text: string): Promise<void> {
     try {
-      await this.d.wa.sendText(to, text);
+      await this.d.actions.sendText(
+        { storeId: flow.storeId, agentId: codManifest.id, target: `flow:${flow.id}` },
+        to,
+        text,
+      );
     } catch (err: unknown) {
       this.d.log.warn(
         { reason: err instanceof Error ? err.name : 'UnknownError' },

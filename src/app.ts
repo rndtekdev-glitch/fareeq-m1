@@ -4,9 +4,11 @@ import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { appApiRoutes } from './api/app-api.js';
 import { SessionSigner, sessionRoutes } from './api/session.js';
+import { buildManifests } from './agents/manifests.js';
 import { CodService } from './cod/service.js';
 import { sweepCodFlows } from './cod/sweep.js';
 import type { Config } from './config.js';
+import { AgentActions } from './core/actions.js';
 import type { Repo } from './db/types.js';
 import { createJobHandler } from './jobs/handler.js';
 import { FieldCrypto } from './lib/crypto.js';
@@ -24,6 +26,7 @@ export interface AppServices {
   tokens: TokenManager;
   salla: SallaClient;
   wa: WhatsAppClient;
+  actions: AgentActions;
   cod: CodService;
   handler: JobHandler;
 }
@@ -58,11 +61,22 @@ export function buildServices(
     http,
     log,
   );
+  const actions = new AgentActions({
+    repo,
+    crypto,
+    wa,
+    salla,
+    log,
+    manifests: buildManifests({
+      confirmedTag: cfg.COD_CONFIRMED_TAG,
+      cancelRequestedTag: cfg.COD_CANCEL_REQUESTED_TAG,
+      codMessagesPerShopperPerDay: cfg.COD_MESSAGES_PER_SHOPPER_PER_DAY,
+    }),
+  });
   const cod = new CodService({
     repo,
     crypto,
-    salla,
-    wa,
+    actions,
     log,
     confirmedTag: cfg.COD_CONFIRMED_TAG,
     cancelRequestedTag: cfg.COD_CANCEL_REQUESTED_TAG,
@@ -72,24 +86,28 @@ export function buildServices(
     repo,
     crypto,
     cod,
-    sweepCod: () =>
-      sweepCodFlows({
+    sweepCod: async () => {
+      const now = new Date();
+      if (now.getUTCMinutes() % 30 === 0) await cod.resendAnswers(now);
+      await sweepCodFlows({
         repo,
         crypto,
-        wa,
+        actions,
         log,
         reminderAfterMs: cfg.COD_REMINDER_AFTER_MINUTES * 60_000,
         timeoutAfterMs: cfg.COD_TIMEOUT_AFTER_MINUTES * 60_000,
         needsOpenWindow: !cfg.WA_COD_TEMPLATE_NAME,
-      }),
+      }, now);
+    },
     tokens,
-    wa,
+    actions,
+    media: wa,
     queue,
     log,
     demoStoreId: cfg.DEMO_STORE_ID,
   });
 
-  return { crypto, tokens, salla, wa, cod, handler };
+  return { crypto, tokens, salla, wa, actions, cod, handler };
 }
 
 /** Must load before the dashboard bundle, which calls the API as soon as it starts. */
@@ -101,9 +119,7 @@ export async function buildApp(
   repo: Repo,
   queue: Queue,
   log: Logger,
-  crypto: FieldCrypto,
-  wa: WhatsAppClient,
-  cod: CodService,
+  { crypto, actions, cod }: Pick<AppServices, 'crypto' | 'actions' | 'cod'>,
   http: HttpOptions = {},
 ): Promise<FastifyInstance> {
   const signer = new SessionSigner(cfg.FIELD_ENCRYPTION_KEY);
@@ -148,7 +164,7 @@ export async function buildApp(
     // App API routes
     await app.register(
       async (scope): Promise<void> => {
-        await appApiRoutes(scope, repo, cfg.DEMO_STORE_ID, log, crypto, wa, cod, signer);
+        await appApiRoutes(scope, repo, cfg.DEMO_STORE_ID, log, crypto, actions, cod, signer);
       },
       { prefix: '/app-api/v1' },
     );

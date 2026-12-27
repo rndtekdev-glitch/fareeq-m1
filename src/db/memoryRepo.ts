@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { CodState } from '../cod/stateMachine.js';
 import { KeyedMutex } from '../lib/mutex.js';
+import type { DecisionResult } from '../core/policy.js';
 import type {
+  ActionState,
   ApprovalDecision,
+  KillSwitchRow,
+  KillSwitchScope,
+  NewAgentAction,
   AuditEntry,
   CodFlowRow,
   CodFlowTransitionExtra,
@@ -69,6 +74,13 @@ const DEFAULT_AGENTS: ReadonlyArray<Omit<StoreAgent, 'enabled'>> = [
   },
 ];
 
+interface MemoryAction extends NewAgentAction {
+  decision: DecisionResult['decision'];
+  reason: DecisionResult['reason'];
+  result: 'started' | 'waiting_for_approval' | 'refused' | 'ok' | 'failed';
+  at: number;
+}
+
 type MemoryCodFlow = CodFlowRow & { deleteAfter: Date | null; createdAt: Date; updatedAt: Date };
 
 /**
@@ -84,6 +96,9 @@ export class MemoryRepo implements Repo {
   readonly tokens = new Map<number, TokenRow>();
   readonly flows = new Map<number, MemoryCodFlow>();
   readonly audits: AuditEntry[] = [];
+  /** Audit rows of agent actions; the ID is the position plus one. */
+  readonly actions: MemoryAction[] = [];
+  readonly killSwitches: KillSwitchRow[] = [];
   readonly agentOverrides = new Map<string, boolean>();
   readonly thankYouReviewLinks = new Map<number, string>();
   readonly thankYouDeliveries = new Map<string, 'claimed' | 'sent' | 'failed'>();
@@ -666,6 +681,76 @@ export class MemoryRepo implements Repo {
     item.status = decision;
     item.decidedBy = decidedBy;
     return true;
+  }
+
+  /** @inheritdoc */
+  async getActionState(storeId: number, agentId: string, shopperHash: string | null): Promise<ActionState> {
+    const isOn = (scope: KillSwitchScope, target: string | null) =>
+      this.killSwitches.some((item) => item.scope === scope && item.targetId === target);
+    const runs = this.actions.filter(
+      (item) => item.storeId === storeId && item.agentId === agentId && item.decision === 'run',
+    );
+    return {
+      storeStatus: this.stores.get(storeId)?.status ?? 'unknown',
+      killed: { global: isOn('global', null), store: isOn('store', String(storeId)), agent: isOn('agent', agentId) },
+      runsLastHour: runs.filter((item) => item.at > Date.now() - 3_600_000).length,
+      messagesToShopper: runs.filter(
+        (item) =>
+          shopperHash !== null &&
+          item.shopperHash === shopperHash &&
+          item.result !== 'failed' &&
+          item.at > Date.now() - 24 * 3_600_000,
+      ).length,
+    };
+  }
+
+  /** @inheritdoc */
+  async beginAction(
+    action: NewAgentAction,
+    evaluate: (state: ActionState) => DecisionResult,
+  ): Promise<{ auditId: number; decision: DecisionResult }> {
+    const decision = evaluate(await this.getActionState(action.storeId, action.agentId, action.shopperHash));
+    const result = ({ run: 'started', approve: 'waiting_for_approval', refuse: 'refused' } as const)[decision.decision];
+    const auditId = this.actions.push({ ...action, ...decision, result, at: Date.now() });
+    return { auditId, decision };
+  }
+
+  /** @inheritdoc */
+  async finishAction(auditId: number, result: 'ok' | 'failed'): Promise<void> {
+    const action = this.actions[auditId - 1];
+    if (action?.result === 'started') action.result = result;
+  }
+
+  /** @inheritdoc */
+  async setKillSwitch(
+    scope: KillSwitchScope,
+    targetId: string | null,
+    on: boolean,
+    setBy: string,
+    reason: string | null,
+  ): Promise<void> {
+    const index = this.killSwitches.findIndex((item) => item.scope === scope && item.targetId === targetId);
+    if (index >= 0) this.killSwitches.splice(index, 1);
+    if (on) this.killSwitches.push({ scope, targetId, setBy, reason });
+  }
+
+  /** @inheritdoc */
+  async listKillSwitches(): Promise<KillSwitchRow[]> {
+    return [...this.killSwitches];
+  }
+
+  /** @inheritdoc */
+  async listUnsyncedCodFlows(idleSince: Date, notBefore: Date): Promise<CodFlowRow[]> {
+    return Array.from(this.flows.values())
+      .filter(
+        (flow) =>
+          ['confirmed', 'cancel_requested'].includes(flow.state) &&
+          !flow.sallaSynced &&
+          flow.updatedAt <= idleSince &&
+          flow.updatedAt >= notBefore &&
+          this.stores.get(flow.storeId)?.status === 'active',
+      )
+      .map((flow) => ({ ...flow }));
   }
 
   /** @inheritdoc */

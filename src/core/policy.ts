@@ -1,5 +1,6 @@
 import type { Manifest, RiskLevel } from './manifest.js';
 import type { ToolDefinition } from './registry.js';
+import { isLimitReached, type UsageState } from './usage.js';
 
 /** Policy enforcement outcome returned by {@link decide}. */
 export type DecisionType = 'run' | 'approve' | 'refuse';
@@ -30,29 +31,35 @@ export type StoreStatus = 'active' | 'uninstalled' | 'needs_reauth' | (string & 
 
 /** Store-level safety and authorization state evaluated by the policy engine. */
 export interface StoreState {
-  /** Global or store-level emergency kill switch. */
+  /** A global, store or agent kill switch is on. */
   isKilled: boolean;
-  /** Agent-specific kill switch for this store. */
-  agentKilled: boolean;
   /** Current installation status (`active`, `uninstalled`, or `needs_reauth`). */
   status: StoreStatus;
-  /** OAuth scopes granted by the merchant during authorization. */
-  grantedScopes: string[];
+  /** OAuth scopes granted by the merchant, or `null` when not known. Salla then decides itself. */
+  grantedScopes: string[] | null;
 }
 
-/** Store and shopper consumption counters evaluated against quotas and consent. */
-export interface UsageState {
-  actionsToday: number;
-  messagesToday: number;
-  limits: {
-    actions_per_day?: number;
-    messages_per_day?: number;
-  };
+/** The parts of a tool that the policy looks at. */
+export type ToolPolicy = Pick<
+  ToolDefinition,
+  'name' | 'risk' | 'inputSchema' | 'reversible' | 'moneyRelated' | 'sallaScopes'
+> & {
+  // A method, so that tools with a typed input fit here. The input is always parsed first.
+  bulk?: { countFrom(input: unknown): number };
+};
+
+/** What the agent already did, and whether this shopper asked us to stop. */
+export interface PolicyUsage extends UsageState {
   shopperOptedOut: boolean;
 }
 
+/**
+ * `workflow`: a fixed step written in our code, such as the COD message.
+ * `suggestion`: anything an AI or a third party proposes.
+ */
+export type ActionOrigin = 'workflow' | 'suggestion';
+
 const RISK_LEVELS: readonly RiskLevel[] = ['read', 'low', 'medium', 'high', 'critical'];
-const DEFAULT_UNLIMITED_CAP = 999_999;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -65,23 +72,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * irreversible, high-risk, bulk, or above-ceiling operations).
  *
  * @param manifest - Validated manifest of the executing agent.
- * @param _agentId - Identifier of the requesting agent (reserved for per-agent DB rule lookups).
  * @param tool - Target tool definition being invoked.
  * @param input - Untrusted tool input payload to validate against the tool schema and manifest rules.
  * @param storeState - Current kill switches, store status, and granted OAuth scopes.
- * @param usage - Current daily consumption metrics and shopper opt-out flag.
+ * @param usage - Current usage counts and shopper opt-out flag.
+ * @param origin - Who proposed the action. Suggestions get the stricter rules.
  * @returns A {@link DecisionResult} (`run`, `approve`, or `refuse`) with its policy reason.
  */
-export function decide<TInput = unknown, TOutput = unknown>(
+export function decide(
   manifest: Manifest,
-  _agentId: string,
-  tool: ToolDefinition<TInput, TOutput>,
+  tool: ToolPolicy,
   input: unknown,
   storeState: StoreState,
-  usage: UsageState,
+  usage: PolicyUsage,
+  origin: ActionOrigin = 'suggestion',
 ): DecisionResult {
   // 1. Global, store, or agent kill switch is enabled
-  if (storeState.isKilled || storeState.agentKilled) {
+  if (storeState.isKilled) {
     return { decision: 'refuse', reason: 'killed' };
   }
 
@@ -97,7 +104,7 @@ export function decide<TInput = unknown, TOutput = unknown>(
   }
 
   // 4. Input fails the tool's Zod schema or manifest allowed_values constraint
-  let parsedInput: TInput;
+  let parsedInput: unknown;
   try {
     parsedInput = tool.inputSchema.parse(input);
     if (manifestTool.allowed_values) {
@@ -116,26 +123,16 @@ export function decide<TInput = unknown, TOutput = unknown>(
   }
 
   // 5. Store has not granted one or more required Salla OAuth scopes
-  if (tool.sallaScopes && tool.sallaScopes.length > 0) {
-    const missingScope = tool.sallaScopes.find(
-      (scope) => !storeState.grantedScopes.includes(scope),
-    );
+  const { grantedScopes } = storeState;
+  if (tool.sallaScopes && grantedScopes) {
+    const missingScope = tool.sallaScopes.find((scope) => !grantedScopes.includes(scope));
     if (missingScope) {
       return { decision: 'refuse', reason: 'scope_missing' };
     }
   }
 
-  // 6. Rate, cost, or daily quota reached (strictest of store or manifest limits applies)
-  const maxActions =
-    usage.limits.actions_per_day || manifest.limits?.runs_per_hour || DEFAULT_UNLIMITED_CAP;
-  const maxMsgs =
-    usage.limits.messages_per_day ||
-    manifest.limits?.messages_per_shopper_per_day ||
-    DEFAULT_UNLIMITED_CAP;
-  if (usage.actionsToday >= maxActions) {
-    return { decision: 'refuse', reason: 'limit_reached' };
-  }
-  if (tool.name.includes('whatsapp') && usage.messagesToday >= maxMsgs) {
+  // 6. Hourly or per-shopper limit reached
+  if (isLimitReached(usage, manifest.limits)) {
     return { decision: 'refuse', reason: 'limit_reached' };
   }
 
@@ -144,10 +141,11 @@ export function decide<TInput = unknown, TOutput = unknown>(
     return { decision: 'refuse', reason: 'no_consent' };
   }
 
-  // 8. Tool is money-related, irreversible, or high/critical risk -> require merchant approval
+  // 8. Tool is money-related, irreversible, or high/critical risk -> require merchant approval.
+  // A message cannot be unsent, but our own fixed steps may send one.
   if (
     tool.moneyRelated ||
-    !tool.reversible ||
+    (!tool.reversible && origin !== 'workflow') ||
     tool.risk === 'high' ||
     tool.risk === 'critical'
   ) {

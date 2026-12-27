@@ -27,6 +27,8 @@ export const codManifest: Manifest = {
       name: 'salla.order.add_tag',
       allowed_values: { tag_name: ['COD-confirmed', 'COD-cancel-requested'] },
     },
+    { name: 'salla.order.mark_confirmed' },
+    { name: 'whatsapp.send_text' },
     { name: 'cod.pending_count' },
   ],
   risk_ceiling: 'low',

@@ -2,6 +2,8 @@ import type { CodService } from '../cod/service.js';
 import { codManifest } from '../cod/manifest.js';
 import { HUMAN_HANDOFF_AGENT_ID } from '../agents/handoff.js';
 import { THANK_YOU_AGENT_ID, THANK_YOU_MESSAGE } from '../agents/templates.js';
+import { CART_AGENT_ID } from '../agents/manifests.js';
+import type { AgentActions } from '../core/actions.js';
 import type { Repo, StoreAgent } from '../db/types.js';
 import { normalizePhone, type FieldCrypto } from '../lib/crypto.js';
 import { parseIntent } from '../lib/intent.js';
@@ -29,7 +31,9 @@ export interface HandlerDeps {
   /** Sends due COD reminders and times out silent orders. */
   sweepCod: () => Promise<void>;
   tokens: TokenManager;
-  wa: WhatsAppClient;
+  actions: AgentActions;
+  /** Read-only: sending goes through `actions`. */
+  media: Pick<WhatsAppClient, 'downloadMedia'>;
   queue: Queue;
   log: Logger;
   demoStoreId: string;
@@ -227,7 +231,11 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
         ? `${THANK_YOU_MESSAGE}\n\nيسعدنا معرفة رأيك بتجربتك: ${reviewLink}`
         : THANK_YOU_MESSAGE;
       try {
-        await d.wa.sendText(phone, message);
+        await d.actions.sendText(
+          { storeId: store.id, agentId: THANK_YOU_AGENT_ID, target: `order:${orderId}`, shopperHash: d.crypto.hashPhone(phone) },
+          phone,
+          message,
+        );
       } catch (err: unknown) {
         await d.repo.finishThankYouDelivery(store.id, String(orderId), 'failed');
         d.log.warn({ event, storeId: store.id, errorName: err instanceof Error ? err.name : 'UnknownError' }, 'failed to send L1 message');
@@ -252,7 +260,11 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
     const customerName = readCustomerFirstName(data);
     try {
       const msg = `مرحباً ${customerName}، لقد تركت بعض المنتجات في سلة التسوق الخاصة بك. هل تريد إكمال طلبك؟`;
-      await d.wa.sendText(phone, msg);
+      await d.actions.sendText(
+        { storeId: store.id, agentId: CART_AGENT_ID, target: `cart:${cartId ?? 'unknown'}`, shopperHash: d.crypto.hashPhone(phone) },
+        phone,
+        msg,
+      );
       await d.repo.audit({ storeId: store.id, actor: 'agent:r2-cart', action: 'cart.recovery.sent', result: 'success' });
       d.log.info({ event, storeId: store.id, cartId }, 'cart recovery message sent');
     } catch (err: unknown) {
@@ -371,8 +383,11 @@ async function transcribeInboundVoice(
   context: InboundContext,
   audio: { messageId: string; audioId: string },
 ): Promise<string> {
-  const buffer = await d.wa.downloadMedia(audio.audioId);
-  const text = await transcribeAudio(buffer, d.log);
+  const text = await d.actions.transcribe(
+    { storeId: context.storeId, agentId: HUMAN_HANDOFF_AGENT_ID, target: `message:${audio.messageId}` },
+    audio.messageId,
+    async () => transcribeAudio(await d.media.downloadMedia(audio.audioId), d.log),
+  );
   // Keep the "[Voice message]" placeholder when nothing intelligible was heard.
   if (text.trim()) {
     await d.repo.updateConversationMessageBody(
@@ -490,7 +505,10 @@ async function sendPersistenceFailure(d: HandlerDeps, phone: string, providerMes
   try {
     const normalizedPhone = normalizePhone(phone);
     if (!normalizedPhone) return;
-    await d.wa.sendText(
+    const store = await d.repo.getStoreByMerchant(d.demoStoreId);
+    if (!store) return;
+    await d.actions.sendText(
+      { storeId: store.id, agentId: HUMAN_HANDOFF_AGENT_ID, target: `message:${providerMessageId}` },
       normalizedPhone,
       'تعذر حفظ رسالتك حالياً ولم يتم توجيهها إلى فريق المتجر. يرجى المحاولة لاحقاً.\n\nYour message could not be saved and was not routed to store staff. Please try again later.',
     );
@@ -585,7 +603,11 @@ async function sendConversationMessage(
   if (messageId === null) return;
   let providerMessageId: string | null;
   try {
-    providerMessageId = await d.wa.sendText(context.phone, body);
+    providerMessageId = await d.actions.sendText(
+      { storeId: context.storeId, agentId: HUMAN_HANDOFF_AGENT_ID, target: `conversation:${context.conversationId}` },
+      context.phone,
+      body,
+    );
   } catch (err: unknown) {
     await d.repo.finishConversationMessage(messageId, 'failed');
     throw err;
@@ -614,7 +636,8 @@ async function handleHandoffNotification(
       return;
     }
     const staffPhone = d.crypto.decrypt(phoneEnc);
-    await d.wa.sendText(
+    await d.actions.sendText(
+      { storeId, agentId: HUMAN_HANDOFF_AGENT_ID, target: `handoff:${handoffId}` },
       staffPhone,
       `New customer handoff #${handoffId} is available in the Fareeq store inbox.`,
     );

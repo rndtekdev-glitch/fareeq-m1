@@ -7,7 +7,7 @@ import { THANK_YOU_AGENT_ID } from '../agents/templates.js';
 import type { HandoffSummaryRow, PendingApproval, Repo, StaffCallListItem } from '../db/types.js';
 import { normalizePhone, type FieldCrypto } from '../lib/crypto.js';
 import type { Logger } from '../logger.js';
-import type { WhatsAppClient } from '../whatsapp/client.js';
+import { ActionNotRunError, type AgentActions } from '../core/actions.js';
 import type { SessionSigner } from './session.js';
 
 declare module 'fastify' {
@@ -104,6 +104,8 @@ export interface StaffCallItemResponse {
   created_at: string;
 }
 
+const STOPPED_MESSAGE = 'Fareeq is stopped for safety right now, so nothing was sent. Please try again later.';
+
 function decryptOrNull(crypto: FieldCrypto, value: string | null): string | null {
   if (!value) return null;
   try {
@@ -177,7 +179,7 @@ export async function appApiRoutes(
   demoStoreId: string,
   log: Logger,
   crypto: FieldCrypto,
-  wa: WhatsAppClient,
+  actions: AgentActions,
   cod: CodService,
   signer: SessionSigner,
 ): Promise<void> {
@@ -253,6 +255,13 @@ export async function appApiRoutes(
       }
       const success = await repo.toggleStoreAgent(request.storeId, agentId, body.enabled);
       if (!success) return reply.status(400).send({ error: 'Failed to toggle agent' });
+      await repo.audit({
+        storeId: request.storeId,
+        actor: request.actor,
+        action: 'agent.toggle',
+        target: agentId,
+        result: body.enabled ? 'on' : 'off',
+      });
       return { success: true, agentId, enabled: body.enabled };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, 'PATCH /agents/:id', request.storeId);
@@ -271,6 +280,13 @@ export async function appApiRoutes(
     try {
       const { reviewLink } = reviewLinkBodySchema.parse(request.body);
       await repo.setThankYouReviewLink(request.storeId, reviewLink);
+      await repo.audit({
+        storeId: request.storeId,
+        actor: request.actor,
+        action: 'agent.settings',
+        target: THANK_YOU_AGENT_ID,
+        result: reviewLink ? 'review_link_set' : 'review_link_removed',
+      });
       return { success: true, reviewLink };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, `PUT /agents/${THANK_YOU_AGENT_ID}/settings`, request.storeId);
@@ -362,7 +378,8 @@ export async function appApiRoutes(
 
       let providerMessageId: string | null;
       try {
-        providerMessageId = await wa.sendText(
+        providerMessageId = await actions.sendText(
+          { storeId: request.storeId, agentId: HUMAN_HANDOFF_AGENT_ID, target: `handoff:${id}`, staff: request.actor },
           crypto.decrypt(handoff.customerPhoneEnc),
           body.text,
         );
@@ -383,6 +400,7 @@ export async function appApiRoutes(
       });
       return { success: true };
     } catch (err: unknown) {
+      if (err instanceof ActionNotRunError) return reply.status(409).send({ error: STOPPED_MESSAGE });
       if (sendAttemptFailed) {
         log.error(
           { route: 'POST /handoffs/:id/replies', storeId: request.storeId, errorName: err instanceof Error ? err.name : 'UnknownError' },
@@ -430,6 +448,13 @@ export async function appApiRoutes(
         request.storeId,
         staffPhone ? crypto.encrypt(staffPhone) : null,
       );
+      await repo.audit({
+        storeId: request.storeId,
+        actor: request.actor,
+        action: 'agent.settings',
+        target: HUMAN_HANDOFF_AGENT_ID,
+        result: staffPhone ? 'staff_phone_set' : 'staff_phone_removed',
+      });
       return { success: true, staffPhone };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, `PUT /agents/${HUMAN_HANDOFF_AGENT_ID}/settings`, request.storeId);
@@ -478,6 +503,7 @@ export async function appApiRoutes(
       if (result === 'not_on_list') {
         return reply.status(409).send({ error: 'This order is no longer on the list' });
       }
+      if (result === 'stopped') return reply.status(409).send({ error: STOPPED_MESSAGE });
       if (result === 'salla_failed') {
         return reply.status(502).send({ error: 'Salla did not save the answer. The order is still on the list; please try again.' });
       }

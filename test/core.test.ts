@@ -16,9 +16,9 @@ describe('Core Policy Engine', () => {
     });
 
     const result = decide(
-      validManifest, 'r1-cod', addTagTool, { order_id: '123', tag_name: 'COD-confirmed' },
-      { isKilled: false, agentKilled: false, status: 'active', grantedScopes: [] }, // Missing orders.read_write
-      { actionsToday: 0, messagesToday: 0, limits: {}, shopperOptedOut: false }
+      validManifest, addTagTool, { order_id: '123', tag_name: 'COD-confirmed' },
+      { isKilled: false, status: 'active', grantedScopes: [] }, // Missing orders.read_write
+      { runsLastHour: 0, messagesToShopper: 0, shopperOptedOut: false }
     );
 
     expect(result.decision).toBe('refuse');

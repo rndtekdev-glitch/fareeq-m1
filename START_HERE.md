@@ -21,7 +21,9 @@ sends thank-you messages, and passes customers to store staff.
 | `src/webhooks/` | Receives Salla and Meta webhooks, checks signatures |
 | `src/jobs/handler.ts` | Decides what each event does |
 | `src/cod/` | COD flow (fixed code, no AI) |
-| `src/core/`, `src/agent-tools/` | Policy engine and tools. **Not connected yet** (item 12) |
+| `src/core/actions.ts` | The gate. Every WhatsApp message and Salla change must go through it |
+| `src/core/`, `src/agent-tools/` | Policy engine, limits and tools used by the gate |
+| `src/agents/manifests.ts` | What each agent may do, and its limits |
 | `public/` | The built dashboard. Its Next.js source is not in this repo |
 | `src/ui/` | Scripts added to that page (login, agent switches, live lists) and the inbox |
 | `migrations/` | Database changes, applied in order |
@@ -30,6 +32,7 @@ sends thank-you messages, and passes customers to store staff.
 
 - Never commit `.env`, keys or tokens.
 - Money, cancellations and bulk messages always need approval.
+- Emergency stop: `npm run kill-switch -- on global "why"`. See [MANUAL.md](MANUAL.md), section 8.1.
 - "Done" means a test or a live run was seen to pass.
 - After each piece of work, update the tracker and [CHANGELOG.md](CHANGELOG.md).
 

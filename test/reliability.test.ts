@@ -26,7 +26,7 @@ async function setup() {
   };
   const svc = buildServices(cfg, repo, log, queue, { fetchFn: ff.fn, sleep: async () => {} });
   inline.setHandler(svc.handler);
-  const app = await buildApp(cfg, repo, queue, log, svc.crypto, svc.wa, svc.cod);
+  const app = await buildApp(cfg, repo, queue, log, svc);
   const post = (url: string, body: unknown, header: string, sign: (raw: string) => string) => {
     const raw = JSON.stringify(body);
     return app.inject({ method: 'POST', url, payload: raw, headers: { 'content-type': 'application/json', [header]: sign(raw) } });
