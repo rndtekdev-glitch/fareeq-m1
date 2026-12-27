@@ -6,6 +6,9 @@ import type {
   ActionState,
   ApprovalDecision,
   ApprovedAction,
+  CartRecoveryAttempt,
+  CartRecoverySettings,
+  NewCartRecoveryAttempt,
   KillSwitchRow,
   KillSwitchScope,
   NewAgentAction,
@@ -796,6 +799,108 @@ export class MemoryRepo implements Repo {
           this.stores.get(flow.storeId)?.status === 'active',
       )
       .map((flow) => ({ ...flow }));
+  }
+
+  readonly cartRecoverySettings = new Map<number, CartRecoverySettings>();
+  readonly cartRecoveryAttempts = new Map<string, CartRecoveryAttempt>();
+  readonly marketingConsent = new Map<string, boolean>();
+
+  private cartKey(storeId: number, cartId: string): string {
+    return `${storeId}:${cartId}`;
+  }
+
+  /** @inheritdoc */
+  async getCartRecoverySettings(storeId: number): Promise<CartRecoverySettings> {
+    return this.cartRecoverySettings.get(storeId) ?? { enabled: false, delayMinutes: 30 };
+  }
+
+  /** @inheritdoc */
+  async setCartRecoverySettings(
+    storeId: number,
+    settings: { enabled?: boolean; delayMinutes?: number },
+  ): Promise<void> {
+    const current = this.cartRecoverySettings.get(storeId) ?? { enabled: false, delayMinutes: 30 };
+    this.cartRecoverySettings.set(storeId, {
+      enabled: settings.enabled ?? current.enabled,
+      delayMinutes: settings.delayMinutes ?? current.delayMinutes,
+    });
+  }
+
+  /** @inheritdoc */
+  async createCartRecoveryAttempt(input: NewCartRecoveryAttempt): Promise<boolean> {
+    const key = this.cartKey(input.storeId, input.cartId);
+    if (this.cartRecoveryAttempts.has(key)) return false;
+    this.cartRecoveryAttempts.set(key, {
+      storeId: input.storeId,
+      cartId: input.cartId,
+      phoneEnc: input.phoneEnc,
+      phoneHash: input.phoneHash,
+      customerNameEnc: input.customerNameEnc,
+      scheduledFor: input.scheduledFor,
+      sentAt: null,
+      status: 'scheduled',
+      cancelReason: null,
+      orderPlacedAt: null,
+    });
+    return true;
+  }
+
+  /** @inheritdoc */
+  async getCartRecoveryAttempt(storeId: number, cartId: string): Promise<CartRecoveryAttempt | null> {
+    const row = this.cartRecoveryAttempts.get(this.cartKey(storeId, cartId));
+    return row ? { ...row } : null;
+  }
+
+  /** @inheritdoc */
+  async markCartRecoverySent(storeId: number, cartId: string, sentAt: Date): Promise<void> {
+    const row = this.cartRecoveryAttempts.get(this.cartKey(storeId, cartId));
+    if (!row) return;
+    row.sentAt = sentAt;
+    row.status = 'sent';
+  }
+
+  /** @inheritdoc */
+  async markCartRecoveryCancelled(storeId: number, cartId: string, reason: string): Promise<void> {
+    const row = this.cartRecoveryAttempts.get(this.cartKey(storeId, cartId));
+    if (!row) return;
+    row.status = 'cancelled';
+    row.cancelReason = reason;
+  }
+
+  /** @inheritdoc */
+  async deferCartRecovery(storeId: number, cartId: string, newScheduledFor: Date): Promise<void> {
+    const row = this.cartRecoveryAttempts.get(this.cartKey(storeId, cartId));
+    if (!row) return;
+    row.scheduledFor = newScheduledFor;
+  }
+
+  /** @inheritdoc */
+  async markCartRecoveryOrderPlaced(storeId: number, cartId: string, placedAt: Date): Promise<void> {
+    const row = this.cartRecoveryAttempts.get(this.cartKey(storeId, cartId));
+    if (!row) return;
+    row.orderPlacedAt = placedAt;
+  }
+
+  /** @inheritdoc */
+  async listDueCartRecoveryAttempts(now: Date): Promise<CartRecoveryAttempt[]> {
+    return Array.from(this.cartRecoveryAttempts.values())
+      .filter((row) => row.status === 'scheduled' && row.scheduledFor.getTime() <= now.getTime())
+      .map((row) => ({ ...row }));
+  }
+
+  /** @inheritdoc */
+  async hasMarketingConsent(storeId: number, phoneHash: string): Promise<boolean> {
+    return this.marketingConsent.get(`${storeId}:${phoneHash}`) ?? false;
+  }
+
+  /** @inheritdoc */
+  async setMarketingConsent(
+    storeId: number,
+    phoneHash: string,
+    granted: boolean,
+    _source?: string,
+  ): Promise<void> {
+    this.marketingConsent.set(`${storeId}:${phoneHash}`, granted);
   }
 
   /** @inheritdoc */

@@ -5,6 +5,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { appApiRoutes } from './api/app-api.js';
 import { SessionSigner, sessionRoutes } from './api/session.js';
 import { buildManifests } from './agents/manifests.js';
+import { CartRecoveryService } from './cart/recovery.js';
 import { CodService } from './cod/service.js';
 import { sweepCodFlows } from './cod/sweep.js';
 import type { Config } from './config.js';
@@ -31,6 +32,7 @@ export interface AppServices {
   actions: AgentActions;
   approved: ApprovedActions;
   cod: CodService;
+  cartRecovery: CartRecoveryService;
   handler: JobHandler;
 }
 
@@ -94,10 +96,18 @@ export function buildServices(
     cancelRequestedTag: cfg.COD_CANCEL_REQUESTED_TAG,
     confirmedStatusSlug: cfg.COD_CONFIRMED_STATUS_SLUG,
   });
+  const cartRecovery = new CartRecoveryService({
+    repo,
+    crypto,
+    actions,
+    log,
+    killSwitch: cfg.CART_RECOVERY_KILL_SWITCH,
+  });
   const handler = createJobHandler({
     repo,
     crypto,
     cod,
+    cartRecovery,
     sweep: async () => {
       const now = new Date();
       await approved.requeue();
@@ -111,6 +121,8 @@ export function buildServices(
         timeoutAfterMs: cfg.COD_TIMEOUT_AFTER_MINUTES * 60_000,
         needsOpenWindow: !cfg.WA_COD_TEMPLATE_NAME,
       }, now);
+      // Cart recovery: deliver scheduled attempts that are due (also applies quiet-hours defer).
+      await cartRecovery.deliverDue(now);
     },
     tokens,
     actions,
@@ -121,7 +133,7 @@ export function buildServices(
     demoStoreId: cfg.DEMO_STORE_ID,
   });
 
-  return { crypto, tokens, salla, wa, actions, approved, cod, handler };
+  return { crypto, tokens, salla, wa, actions, approved, cod, cartRecovery, handler };
 }
 
 /** Must load before the dashboard bundle, which calls the API as soon as it starts. */

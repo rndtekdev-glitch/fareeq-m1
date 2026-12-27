@@ -10,6 +10,9 @@ import type {
   ActionState,
   ApprovalDecision,
   ApprovedAction,
+  CartRecoveryAttempt,
+  CartRecoverySettings,
+  NewCartRecoveryAttempt,
   KillSwitchRow,
   KillSwitchScope,
   NewAgentAction,
@@ -1214,6 +1217,205 @@ export class PgRepo implements Repo {
       return result.rows.map(toFlow);
     } catch (err: unknown) {
       this.logError('listUnsyncedCodFlows', err, {});
+      throw err;
+    }
+  }
+
+  async getCartRecoverySettings(storeId: number): Promise<CartRecoverySettings> {
+    try {
+      const result = await this.pool.query<{ cart_recovery_enabled: boolean; cart_recovery_delay_minutes: number }>(
+        'SELECT cart_recovery_enabled, cart_recovery_delay_minutes FROM cart_recovery_settings WHERE store_id = $1',
+        [storeId],
+      );
+      const row = result.rows[0];
+      if (!row) return { enabled: false, delayMinutes: 30 };
+      return { enabled: row.cart_recovery_enabled, delayMinutes: row.cart_recovery_delay_minutes };
+    } catch (err: unknown) {
+      this.logError('getCartRecoverySettings', err, { storeId });
+      throw err;
+    }
+  }
+
+  async setCartRecoverySettings(
+    storeId: number,
+    settings: { enabled?: boolean; delayMinutes?: number },
+  ): Promise<void> {
+    try {
+      await this.pool.query(
+        `INSERT INTO cart_recovery_settings (store_id, cart_recovery_enabled, cart_recovery_delay_minutes)
+         VALUES ($1, COALESCE($2, false), COALESCE($3, 30))
+         ON CONFLICT (store_id) DO UPDATE SET
+           cart_recovery_enabled = COALESCE($2, cart_recovery_settings.cart_recovery_enabled),
+           cart_recovery_delay_minutes = COALESCE($3, cart_recovery_settings.cart_recovery_delay_minutes),
+           updated_at = now()`,
+        [storeId, settings.enabled ?? null, settings.delayMinutes ?? null],
+      );
+    } catch (err: unknown) {
+      this.logError('setCartRecoverySettings', err, { storeId });
+      throw err;
+    }
+  }
+
+  async createCartRecoveryAttempt(input: NewCartRecoveryAttempt): Promise<boolean> {
+    try {
+      const result = await this.pool.query<{ cart_id: string }>(
+        `INSERT INTO cart_recovery_attempts
+           (store_id, cart_id, phone_enc, phone_hash, customer_name_enc, scheduled_for)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (store_id, cart_id) DO NOTHING
+         RETURNING cart_id`,
+        [input.storeId, input.cartId, input.phoneEnc, input.phoneHash, input.customerNameEnc, input.scheduledFor],
+      );
+      return result.rows.length === 1;
+    } catch (err: unknown) {
+      this.logError('createCartRecoveryAttempt', err, { storeId: input.storeId, cartId: input.cartId });
+      throw err;
+    }
+  }
+
+  async getCartRecoveryAttempt(storeId: number, cartId: string): Promise<CartRecoveryAttempt | null> {
+    try {
+      const result = await this.pool.query(
+        `SELECT store_id, cart_id, phone_enc, phone_hash, customer_name_enc, scheduled_for,
+                cart_recovery_sent_at, status, cancel_reason, order_placed_at
+           FROM cart_recovery_attempts WHERE store_id = $1 AND cart_id = $2`,
+        [storeId, cartId],
+      );
+      const row = result.rows[0];
+      if (!row) return null;
+      return {
+        storeId: row.store_id,
+        cartId: row.cart_id,
+        phoneEnc: row.phone_enc,
+        phoneHash: row.phone_hash,
+        customerNameEnc: row.customer_name_enc,
+        scheduledFor: row.scheduled_for,
+        sentAt: row.cart_recovery_sent_at,
+        status: row.status,
+        cancelReason: row.cancel_reason,
+        orderPlacedAt: row.order_placed_at,
+      };
+    } catch (err: unknown) {
+      this.logError('getCartRecoveryAttempt', err, { storeId, cartId });
+      throw err;
+    }
+  }
+
+  async markCartRecoverySent(storeId: number, cartId: string, sentAt: Date): Promise<void> {
+    try {
+      await this.pool.query(
+        `UPDATE cart_recovery_attempts
+           SET status = 'sent', cart_recovery_sent_at = $3, updated_at = now()
+         WHERE store_id = $1 AND cart_id = $2`,
+        [storeId, cartId, sentAt],
+      );
+    } catch (err: unknown) {
+      this.logError('markCartRecoverySent', err, { storeId, cartId });
+      throw err;
+    }
+  }
+
+  async markCartRecoveryCancelled(storeId: number, cartId: string, reason: string): Promise<void> {
+    try {
+      await this.pool.query(
+        `UPDATE cart_recovery_attempts
+           SET status = 'cancelled', cancel_reason = $3, updated_at = now()
+         WHERE store_id = $1 AND cart_id = $2`,
+        [storeId, cartId, reason],
+      );
+    } catch (err: unknown) {
+      this.logError('markCartRecoveryCancelled', err, { storeId, cartId });
+      throw err;
+    }
+  }
+
+  async deferCartRecovery(storeId: number, cartId: string, newScheduledFor: Date): Promise<void> {
+    try {
+      await this.pool.query(
+        `UPDATE cart_recovery_attempts
+           SET scheduled_for = $3, updated_at = now()
+         WHERE store_id = $1 AND cart_id = $2 AND status = 'scheduled'`,
+        [storeId, cartId, newScheduledFor],
+      );
+    } catch (err: unknown) {
+      this.logError('deferCartRecovery', err, { storeId, cartId });
+      throw err;
+    }
+  }
+
+  async markCartRecoveryOrderPlaced(storeId: number, cartId: string, placedAt: Date): Promise<void> {
+    try {
+      await this.pool.query(
+        `UPDATE cart_recovery_attempts
+           SET order_placed_at = $3, updated_at = now()
+         WHERE store_id = $1 AND cart_id = $2`,
+        [storeId, cartId, placedAt],
+      );
+    } catch (err: unknown) {
+      this.logError('markCartRecoveryOrderPlaced', err, { storeId, cartId });
+      throw err;
+    }
+  }
+
+  async listDueCartRecoveryAttempts(now: Date): Promise<CartRecoveryAttempt[]> {
+    try {
+      const result = await this.pool.query(
+        `SELECT store_id, cart_id, phone_enc, phone_hash, customer_name_enc, scheduled_for,
+                cart_recovery_sent_at, status, cancel_reason, order_placed_at
+           FROM cart_recovery_attempts
+           WHERE status = 'scheduled' AND scheduled_for <= $1
+           ORDER BY scheduled_for ASC LIMIT 100`,
+        [now],
+      );
+      return result.rows.map((row) => ({
+        storeId: row.store_id,
+        cartId: row.cart_id,
+        phoneEnc: row.phone_enc,
+        phoneHash: row.phone_hash,
+        customerNameEnc: row.customer_name_enc,
+        scheduledFor: row.scheduled_for,
+        sentAt: row.cart_recovery_sent_at,
+        status: row.status,
+        cancelReason: row.cancel_reason,
+        orderPlacedAt: row.order_placed_at,
+      }));
+    } catch (err: unknown) {
+      this.logError('listDueCartRecoveryAttempts', err, {});
+      throw err;
+    }
+  }
+
+  async hasMarketingConsent(storeId: number, phoneHash: string): Promise<boolean> {
+    try {
+      const result = await this.pool.query<{ granted: boolean }>(
+        'SELECT granted FROM marketing_consent WHERE store_id = $1 AND phone_hash = $2',
+        [storeId, phoneHash],
+      );
+      return result.rows[0]?.granted === true;
+    } catch (err: unknown) {
+      this.logError('hasMarketingConsent', err, { storeId });
+      throw err;
+    }
+  }
+
+  async setMarketingConsent(
+    storeId: number,
+    phoneHash: string,
+    granted: boolean,
+    source?: string,
+  ): Promise<void> {
+    try {
+      await this.pool.query(
+        `INSERT INTO marketing_consent (store_id, phone_hash, granted, source)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (store_id, phone_hash) DO UPDATE SET
+           granted = EXCLUDED.granted,
+           source = COALESCE(EXCLUDED.source, marketing_consent.source),
+           updated_at = now()`,
+        [storeId, phoneHash, granted, source ?? null],
+      );
+    } catch (err: unknown) {
+      this.logError('setMarketingConsent', err, { storeId });
       throw err;
     }
   }

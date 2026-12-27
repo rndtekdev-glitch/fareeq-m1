@@ -34,6 +34,7 @@ sends thank-you messages, and passes customers to store staff.
 - Never commit `.env`, keys or tokens.
 - Money, cancellations and bulk messages always need approval.
 - Emergency stop: `npm run kill-switch -- on global "why"`. See [MANUAL.md](MANUAL.md), section 8.1.
+- R2 cart recovery is **off by default**. Turn it on per store (`cart_recovery_enabled`) once consent and copy are agreed. Global block: set `CART_RECOVERY_KILL_SWITCH=true`.
 - "Done" means a test or a live run was seen to pass.
 - After each piece of work, update the tracker and [CHANGELOG.md](CHANGELOG.md).
 

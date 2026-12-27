@@ -3,6 +3,8 @@
 ## Unreleased (branch `build/v1`)
 
 ### Added
+- R2 cart recovery, v1 safe (off by default). New setting `cart_recovery_enabled` per store and new env `CART_RECOVERY_KILL_SWITCH` for a global stop. Delivery is delayed by `cart_recovery_delay_minutes` (default 30); the cart state is re-checked before sending and the send is cancelled if an order was placed. Riyadh quiet hours 22:00–09:00 defer sending to 09:00. PDPL marketing consent is checked (cart recovery only; COD confirmation is unaffected). One message per cart, ever, tracked by `cart_recovery_sent_at`.
+- Migration 012 adds `cart_recovery_settings`, `cart_recovery_attempts`, and `marketing_consent` tables.
 - Agent on/off, handoff inbox and thank-you improvements from `feature/agents-fix`.
 - CI workflow: typecheck, build, and all tests with Postgres. It first runs when the branch is pushed.
 - Docs: START_HERE, build guide, roadmap, tracker, plan and status report.

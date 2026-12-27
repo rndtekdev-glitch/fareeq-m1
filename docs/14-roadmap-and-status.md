@@ -9,7 +9,7 @@ Version 1 scope was approved by Awais on 2026-12-28. Item numbers are from [PLAN
 | R1 COD confirmation | Works in tests, with reminder and timeout | Live run (14) |
 | Human handoff | Works in tests, with an inbox and real login | Live run (14) |
 | Thank-you message | Works in tests | Live run (14) |
-| R2 cart recovery | One basic message, no on/off or consent | Item 17 |
+| R2 cart recovery | v1 safe (off by default): per-store switch, global kill switch, +30 min delay with Riyadh quiet hours, PDPL consent, one message per cart | Live run (14); merchant UI to flip the switch |
 | R4 revenue numbers | Not started | Item 18 |
 | R6 merchant voice (read-only) | Transcribes and can hand off; does not answer questions | Items 15, 16 |
 

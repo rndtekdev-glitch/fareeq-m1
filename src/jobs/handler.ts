@@ -1,8 +1,8 @@
 import type { CodService } from '../cod/service.js';
+import type { CartRecoveryService } from '../cart/recovery.js';
 import { codManifest } from '../cod/manifest.js';
 import { HUMAN_HANDOFF_AGENT_ID } from '../agents/handoff.js';
 import { THANK_YOU_AGENT_ID, THANK_YOU_MESSAGE } from '../agents/templates.js';
-import { CART_AGENT_ID } from '../agents/manifests.js';
 import type { AgentActions } from '../core/actions.js';
 import type { ApprovedActions } from '../core/approvals.js';
 import type { Repo, StoreAgent } from '../db/types.js';
@@ -29,6 +29,7 @@ export interface HandlerDeps {
   repo: Repo;
   crypto: FieldCrypto;
   cod: CodService;
+  cartRecovery: CartRecoveryService;
   /** Every minute: due COD reminders and timeouts, and approved actions that wait too long. */
   sweep: () => Promise<void>;
   tokens: TokenManager;
@@ -186,6 +187,11 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
 
   if (event === 'order.created') {
     if (store.status !== 'active') return;
+    // Cart recovery: if this order came from a tracked abandoned cart, cancel the pending send.
+    const cartIdForOrder = readOrderCartId(data);
+    if (cartIdForOrder) {
+      await d.cartRecovery.onOrderCreated(store.id, cartIdForOrder, new Date());
+    }
     const codAgent = (await d.repo.getStoreAgents(store.id)).find(
       (agent) => agent.id === codManifest.id,
     );
@@ -258,26 +264,34 @@ async function handleSalla(d: HandlerDeps, event: string, body: unknown): Promis
   if (event === 'abandoned.cart' || event === 'cart.abandoned') {
     if (store.status !== 'active') return;
     const cartId = readOptionalId(data);
-    d.log.info({ event, cartId }, 'abandoned cart detected, initiating recovery flow');
-    const phone = isRecord(data) ? readOrderPhone(data) : null;
-    if (!phone) {
-      d.log.warn({ event, storeId: store.id, cartId }, 'abandoned cart has no usable phone; skipping');
+    if (cartId === undefined) {
+      d.log.warn({ event, storeId: store.id }, 'abandoned cart has no ID; skipping');
       return;
     }
+    const phone = isRecord(data) ? readOrderPhone(data) : null;
     const customerName = readCustomerFirstName(data);
-    try {
-      const msg = `مرحباً ${customerName}، لقد تركت بعض المنتجات في سلة التسوق الخاصة بك. هل تريد إكمال طلبك؟`;
-      await d.actions.sendText(
-        { storeId: store.id, agentId: CART_AGENT_ID, target: `cart:${cartId ?? 'unknown'}`, shopperHash: d.crypto.hashPhone(phone) },
-        phone,
-        msg,
-      );
-      await d.repo.audit({ storeId: store.id, actor: 'agent:r2-cart', action: 'cart.recovery.sent', result: 'success' });
-      d.log.info({ event, storeId: store.id, cartId }, 'cart recovery message sent');
-    } catch (err: unknown) {
-      d.log.warn({ event, storeId: store.id, errorName: err instanceof Error ? err.name : 'UnknownError' }, 'failed to send cart recovery message');
-    }
+    const outcome = await d.cartRecovery.onAbandonedCart({
+      storeId: store.id,
+      cartId: String(cartId),
+      phone,
+      customerName,
+      now: new Date(),
+    });
+    d.log.info({ event, storeId: store.id, cartId, outcome }, 'abandoned cart handled');
   }
+}
+
+/** Reads the cart ID from an `order.created` payload if the order came from a tracked cart. */
+function readOrderCartId(data: unknown): string | null {
+  if (!isRecord(data)) return null;
+  if (typeof data.cart_id === 'string' || typeof data.cart_id === 'number') {
+    return String(data.cart_id);
+  }
+  if (isRecord(data.cart)) {
+    const { id } = data.cart;
+    if (typeof id === 'string' || typeof id === 'number') return String(id);
+  }
+  return null;
 }
 
 interface InboundContext {

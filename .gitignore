@@ -14,3 +14,4 @@ cloudflared.exe
 *api-key*
 *.pem
 *.key
+test-evidence/

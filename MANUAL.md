@@ -606,6 +606,32 @@ npm run kill-switch -- off global
 
 On Railway, SSH into the API service and use `node dist/tools/killSwitch.js on global "why"`.
 
+#### 8.1.1 Cart recovery (R2) switches
+
+R2 cart recovery is **off by default** on every store. It has two independent off-switches:
+
+- Per store, in the `cart_recovery_settings` table:
+  ```sql
+  INSERT INTO cart_recovery_settings (store_id, cart_recovery_enabled, cart_recovery_delay_minutes)
+  VALUES (<store id>, true, 30)
+  ON CONFLICT (store_id) DO UPDATE SET cart_recovery_enabled = EXCLUDED.cart_recovery_enabled;
+  ```
+  While `cart_recovery_enabled = false`, abandoned.cart events are logged and nothing is sent.
+- Globally, as an environment variable: set `CART_RECOVERY_KILL_SWITCH=true` and restart the API
+  and worker. While it is on, no cart recovery message goes out, whatever any store has set.
+
+Other R2 rules (also enforced by the code):
+
+- +30 minute delay (per store `cart_recovery_delay_minutes`). The cart state is re-checked
+  before sending; if an order was placed for the same cart, the send is cancelled.
+- Riyadh quiet hours: never between 22:00 and 09:00 local time. A send that falls inside is
+  deferred to 09:00.
+- PDPL marketing consent: `marketing_consent.granted = true` for that store+shopper. Without
+  consent, the send is logged ("no consent") and cancelled. COD confirmation is transactional
+  and is NOT gated by this consent.
+- One message per cart, ever. The `cart_recovery_sent_at` column is set when the message leaves;
+  a cart row with a value there is never resent.
+
 While it is on:
 
 - No WhatsApp message and no Salla change goes out. A global or store stop also stops staff replies and call-list answers. An agent stop does not stop staff.

@@ -15,7 +15,7 @@ item,section,title,status,evidence,notes
 14,c,Live run on the demo store,blocked,docs/15-live-run.md (prepared; not run),"Waiting for Awais: Railway login, SALLA_APP_ID, fresh Meta token, test phone, yes to deploy"
 15,d,Claude API for intent and replies,todo,,Needs a Claude API key
 16,d,R6 merchant voice with real data,todo,,
-17,d,R2 cart recovery,todo,,
+17,d,R2 cart recovery,done,test/cart-recovery.test.ts; migration 012,"v1 safe: off by default. Per-store cart_recovery_enabled, env CART_RECOVERY_KILL_SWITCH, +30 min delay with Riyadh quiet hours defer, PDPL marketing consent, one message per cart (cart_recovery_sent_at)"
 18,d,R4 simple revenue,todo,,
 19,d,Mark v2 items in the dashboard,partial,docs/14-roadmap-and-status.md,Roadmap done; dashboard not changed
 20,e,Data deletion,todo,,Needs time limits from Legal

@@ -47,6 +47,12 @@ const envSchema = z.object({
   WA_ACCESS_TOKEN: z.string().min(1),
   WA_COD_TEMPLATE_NAME: z.string().default(''),
   WA_COD_TEMPLATE_LANG: z.string().default('ar'),
+
+  /** Global kill switch for R2 cart recovery. When `true`, no cart recovery message is sent. */
+  CART_RECOVERY_KILL_SWITCH: z
+    .string()
+    .default('false')
+    .transform((value) => value.trim().toLowerCase() === 'true'),
 });
 
 /** Validated application runtime configuration including the parsed WhatsApp allowlist. */

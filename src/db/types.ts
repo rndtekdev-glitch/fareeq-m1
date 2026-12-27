@@ -242,6 +242,36 @@ export interface NewHandoff {
   reasonEnc: string;
 }
 
+/** Per-store cart recovery (R2) settings. Off by default. */
+export interface CartRecoverySettings {
+  enabled: boolean;
+  delayMinutes: number;
+}
+
+/** Shape of a scheduled cart recovery attempt. One row per (store, cart). */
+export interface CartRecoveryAttempt {
+  storeId: number;
+  cartId: string;
+  phoneEnc: string | null;
+  phoneHash: string | null;
+  customerNameEnc: string | null;
+  scheduledFor: Date;
+  sentAt: Date | null;
+  status: 'scheduled' | 'sent' | 'cancelled';
+  cancelReason: string | null;
+  orderPlacedAt: Date | null;
+}
+
+/** Input for creating a new cart recovery attempt. */
+export interface NewCartRecoveryAttempt {
+  storeId: number;
+  cartId: string;
+  phoneEnc: string;
+  phoneHash: string;
+  customerNameEnc: string;
+  scheduledFor: Date;
+}
+
 /** Pending action request awaiting merchant approval in the dashboard queue. */
 export interface PendingApproval {
   id: string;
@@ -409,6 +439,41 @@ export interface Repo {
    * the hourly limit.
    */
   listUnsyncedCodFlows(idleSince: Date, notBefore: Date): Promise<CodFlowRow[]>;
+
+  /** Reads the cart recovery (R2) settings for a store. Defaults: disabled, 30 minutes. */
+  getCartRecoverySettings(storeId: number): Promise<CartRecoverySettings>;
+  /** Writes the cart recovery settings for a store. Pass `null` to keep a field unchanged. */
+  setCartRecoverySettings(
+    storeId: number,
+    settings: { enabled?: boolean; delayMinutes?: number },
+  ): Promise<void>;
+  /**
+   * Inserts a cart recovery attempt. Returns `false` when one already exists for the
+   * `(store_id, cart_id)` pair (duplicate abandoned.cart deliveries do not resend).
+   */
+  createCartRecoveryAttempt(input: NewCartRecoveryAttempt): Promise<boolean>;
+  /** Reads one cart recovery attempt by its natural key. */
+  getCartRecoveryAttempt(storeId: number, cartId: string): Promise<CartRecoveryAttempt | null>;
+  /** Marks an attempt as sent and stamps `cart_recovery_sent_at`. */
+  markCartRecoverySent(storeId: number, cartId: string, sentAt: Date): Promise<void>;
+  /** Marks an attempt as cancelled with a reason; never resent. */
+  markCartRecoveryCancelled(storeId: number, cartId: string, reason: string): Promise<void>;
+  /** Pushes the attempt's `scheduled_for` forward (used for Riyadh quiet hours). */
+  deferCartRecovery(storeId: number, cartId: string, newScheduledFor: Date): Promise<void>;
+  /** Records that an order was placed for this cart; the next deliver call will cancel. */
+  markCartRecoveryOrderPlaced(storeId: number, cartId: string, placedAt: Date): Promise<void>;
+  /** Scheduled attempts whose `scheduled_for <= now`. */
+  listDueCartRecoveryAttempts(now: Date): Promise<CartRecoveryAttempt[]>;
+
+  /** PDPL marketing consent check for cart recovery sends. */
+  hasMarketingConsent(storeId: number, phoneHash: string): Promise<boolean>;
+  /** Writes PDPL marketing consent for a shopper. */
+  setMarketingConsent(
+    storeId: number,
+    phoneHash: string,
+    granted: boolean,
+    source?: string,
+  ): Promise<void>;
 
   /** Appends an entry to the immutable store audit log. */
   audit(entry: AuditEntry): Promise<void>;

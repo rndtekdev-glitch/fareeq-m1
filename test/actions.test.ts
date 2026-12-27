@@ -77,10 +77,12 @@ describe('Kill switch', () => {
     await t.kill(scope);
     await everything(t);
     expect(t.calls()).toEqual([]);
-    expect(t.repo.actions.length).toBeGreaterThanOrEqual(6);
+    expect(t.repo.actions.length).toBeGreaterThanOrEqual(5);
     expect(t.repo.actions.every((a) => a.decision === 'refuse' && a.reason === 'killed')).toBe(true);
+    // Cart recovery (r2-cart) is off by default now: abandoned.cart schedules an attempt
+    // without hitting the gate. The kill switch is still rechecked at deliver time.
     expect(new Set(t.repo.actions.map((a) => a.agentId))).toEqual(
-      new Set([codManifest.id, THANK_YOU_AGENT_ID, CART_AGENT_ID, HUMAN_HANDOFF_AGENT_ID]),
+      new Set([codManifest.id, THANK_YOU_AGENT_ID, HUMAN_HANDOFF_AGENT_ID]),
     );
     expect(t.repo.handoffs.size).toBe(1); // staff still see that the customer asked for help
   });
@@ -90,7 +92,8 @@ describe('Kill switch', () => {
     await t.kill('agent', true, codManifest.id);
     await everything(t);
     const ran = new Set(t.repo.actions.filter((a) => a.decision === 'run').map((a) => a.agentId));
-    expect(ran).toEqual(new Set([THANK_YOU_AGENT_ID, CART_AGENT_ID, HUMAN_HANDOFF_AGENT_ID]));
+    // r2-cart no longer sends eagerly — abandoned.cart is scheduled, so no run-decision audit.
+    expect(ran).toEqual(new Set([THANK_YOU_AGENT_ID, HUMAN_HANDOFF_AGENT_ID]));
   });
 
   it('stops staff messages with a clear answer, and leaves the call list order in place', async () => {
@@ -155,7 +158,9 @@ describe('Audit', () => {
   it('marks failures, and records the person for staff actions', async () => {
     const t = await setup();
     t.down.wa = true;
-    await t.salla('abandoned.cart', { id: 6, customer });
+    // A text inbound triggers the auto-reply through the action gate; r2-cart no longer
+    // sends eagerly on abandoned.cart, so use this path to force a send failure.
+    await t.meta({ type: 'text', text: { body: 'hello' } });
     expect(t.repo.actions).toMatchObject([{ decision: 'run', result: 'failed' }]);
     t.down.wa = false;
     await t.order();
