@@ -11,7 +11,7 @@ import { parseIntent } from '../src/lib/intent.js';
 import { transcribeAudio } from '../src/lib/stt.js';
 import { InlineQueue } from '../src/queue/queue.js';
 import { assertDisposableTestDatabase } from './dbGuard.js';
-import { DEMO, fakeFetch, json, metaSig, PHONE, sallaSig, silentLog, testConfig } from './helpers.js';
+import { DEMO, fakeFetch, json, metaSig, PHONE, sallaSig, silentLog, testConfig, staffHeaders } from './helpers.js';
 
 vi.mock('../src/lib/stt.js', () => ({ transcribeAudio: vi.fn() }));
 vi.mock('../src/lib/intent.js', () => ({ parseIntent: vi.fn() }));
@@ -21,7 +21,7 @@ beforeEach(() => {
   vi.mocked(parseIntent).mockReset().mockResolvedValue({ intent: 'unknown', confidence: 0 });
 });
 
-const headers = { authorization: 'Bearer demo-token' };
+const headers = staffHeaders();
 
 async function setup() {
   const cfg = testConfig();

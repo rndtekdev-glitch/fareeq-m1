@@ -5,7 +5,7 @@ import { buildApp, buildServices } from '../src/app.js';
 import { THANK_YOU_MESSAGE } from '../src/agents/templates.js';
 import { MemoryRepo } from '../src/db/memoryRepo.js';
 import { InlineQueue } from '../src/queue/queue.js';
-import { DEMO, fakeFetch, json, metaSig, orderCreatedBody, PHONE, sallaSig, silentLog, testConfig } from './helpers.js';
+import { DEMO, fakeFetch, json, metaSig, orderCreatedBody, PHONE, sallaSig, silentLog, testConfig, staffHeaders } from './helpers.js';
 
 async function setup(cfgOver: Record<string, string> = {}, logOverride?: ReturnType<typeof silentLog>) {
   const cfg = testConfig(cfgOver);
@@ -102,7 +102,7 @@ describe('M1 demo flow', () => {
     const paused = await t.app.inject({
       method: 'PATCH',
       url: '/app-api/v1/agents/r1-cod-confirmation',
-      headers: { authorization: 'Bearer demo-token' },
+      headers: staffHeaders(),
       payload: { enabled: false },
     });
     expect(paused.statusCode).toBe(200);
@@ -111,7 +111,7 @@ describe('M1 demo flow', () => {
     const agents = await t.app.inject({
       method: 'GET',
       url: '/app-api/v1/agents',
-      headers: { authorization: 'Bearer demo-token' },
+      headers: staffHeaders(),
     });
     expect(agents.json().agents).toContainEqual(
       expect.objectContaining({ id: 'r1-cod-confirmation', status: 'paused' }),
@@ -124,7 +124,7 @@ describe('M1 demo flow', () => {
     const resumed = await t.app.inject({
       method: 'PATCH',
       url: '/app-api/v1/agents/r1-cod-confirmation',
-      headers: { authorization: 'Bearer demo-token' },
+      headers: staffHeaders(),
       payload: { enabled: true },
     });
     expect(resumed.statusCode).toBe(200);
@@ -140,7 +140,7 @@ describe('M1 demo flow', () => {
     const response = await t.app.inject({
       method: 'PATCH',
       url: '/app-api/v1/agents/r5-human-handoff',
-      headers: { authorization: 'Bearer demo-token' },
+      headers: staffHeaders(),
       payload: { enabled: true },
     });
 
@@ -179,7 +179,7 @@ describe('M1 demo flow', () => {
     await t.app.inject({
       method: 'PATCH',
       url: '/app-api/v1/agents/r5-human-handoff',
-      headers: { authorization: 'Bearer demo-token' },
+      headers: staffHeaders(),
       payload: { enabled: true },
     });
     const originalSend = t.queue.send.bind(t.queue);
@@ -225,7 +225,7 @@ describe('M1 demo flow', () => {
       reasonEnc: t.svc.crypto.encrypt('other store handoff'),
     });
 
-    const headers = { authorization: 'Bearer demo-token' };
+    const headers = staffHeaders();
     const list = await t.app.inject({ method: 'GET', url: '/app-api/v1/handoffs', headers });
     expect(list.json().handoffs).toHaveLength(0);
     const detail = await t.app.inject({
@@ -241,7 +241,7 @@ describe('M1 demo flow', () => {
     const staffPhone = '966500000002';
     const t = await setup({ WA_TEST_RECIPIENT_ALLOWLIST: `${PHONE},${staffPhone}` });
     await t.authorize();
-    const headers = { authorization: 'Bearer demo-token' };
+    const headers = staffHeaders();
 
     expect((await t.app.inject({
       method: 'PATCH',
@@ -381,7 +381,7 @@ describe('M1 demo flow', () => {
     await t.app.inject({
       method: 'PATCH',
       url: '/app-api/v1/agents/r5-human-handoff',
-      headers: { authorization: 'Bearer demo-token' },
+      headers: staffHeaders(),
       payload: { enabled: true },
     });
 
@@ -425,7 +425,7 @@ describe('M1 demo flow', () => {
     const paused = await t.app.inject({
       method: 'PATCH',
       url: '/app-api/v1/agents/l1-thank-you',
-      headers: { authorization: 'Bearer demo-token' },
+      headers: staffHeaders(),
       payload: { enabled: false },
     });
     expect(paused.statusCode).toBe(200);
@@ -436,7 +436,7 @@ describe('M1 demo flow', () => {
     const resumed = await t.app.inject({
       method: 'PATCH',
       url: '/app-api/v1/agents/l1-thank-you',
-      headers: { authorization: 'Bearer demo-token' },
+      headers: staffHeaders(),
       payload: { enabled: true },
     });
     expect(resumed.statusCode).toBe(200);
@@ -449,7 +449,7 @@ describe('M1 demo flow', () => {
   it('sends a review request only with a valid per-store review link', async () => {
     const t = await setup();
     await t.authorize();
-    const headers = { authorization: 'Bearer demo-token' };
+    const headers = staffHeaders();
     const reviewLink = 'https://shop.example/reviews';
 
     const saved = await t.app.inject({
@@ -492,7 +492,7 @@ describe('M1 demo flow', () => {
     const response = await t.app.inject({
       method: 'PUT',
       url: '/app-api/v1/agents/l1-thank-you/settings',
-      headers: { authorization: 'Bearer demo-token' },
+      headers: staffHeaders(),
       payload: { reviewLink: 'http://shop.example/reviews' },
     });
     expect(response.statusCode).toBe(400);

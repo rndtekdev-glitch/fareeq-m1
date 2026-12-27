@@ -110,6 +110,7 @@ Variable	Purpose	Where set
 SALLA_CLIENT_ID	Salla app client id	Railway
 SALLA_CLIENT_SECRET	Salla app client secret	Railway
 SALLA_WEBHOOK_SECRET	Verifies the signature of Salla webhooks	Railway
+SALLA_APP_ID	Needed for dashboard login (Partner Portal app ID)	Railway
 Database connection string	PostgreSQL access	Railway. [CONFIRM] variable name
 Meta / WhatsApp access token, phone number id, app secret, webhook verify token	WhatsApp Cloud API and Meta webhook checks	Railway. [CONFIRM] variable names
 Groq API key	Voice transcription	Railway. [CONFIRM] variable name
@@ -173,9 +174,9 @@ The transcript and the reply are saved. [CONFIRM] whether the audio file itself 
 Human handoff
 The worker stores inbound WhatsApp messages and customer/store identity encrypted in PostgreSQL. When the handoff agent is enabled, a handoff is persisted and its notification job is enqueued before the customer receives confirmation.
 Staff use `/inbox` to view the conversation, claim it, and reply over the existing WhatsApp Cloud API. While a handoff is pending or assigned, the bot does not send automated replies to that conversation. Staff must explicitly resolve it to return control to automation.
-Optional staff WhatsApp notifications are sent only to the store-configured number; the inbox remains the primary queue. The current API is demo-store bound and its claimant is `merchant@demo.com`; production-grade staff identities and authentication are not implemented.
+Optional staff WhatsApp notifications are sent only to the store-configured number; the inbox remains the primary queue. The API serves the demo store only. Staff sign in through Salla, and each action records the Salla user ID.
 
-Human handoff APIs (all under `/app-api/v1`, using the existing demo Bearer gate):
+Human handoff APIs (all under `/app-api/v1`, using the dashboard session from `POST /session`):
 `GET /handoffs`, `GET /handoffs/:id`, `POST /handoffs/:id/claim`, `POST /handoffs/:id/replies`, `POST /handoffs/:id/resolve`, and `GET/PUT /agents/r5-human-handoff/settings`.
 Migration `006_human_handoff.sql` seeds `r5-human-handoff` and creates the conversation, handoff, and encrypted-message tables.
 

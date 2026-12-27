@@ -29,8 +29,8 @@ npm run dev:worker
 
 Run the API and the worker in two terminals. Build first: the inbox and the on/off switches load from `dist/`.
 
-- Dashboard: http://localhost:3000
-- Handoff inbox: http://localhost:3000/inbox
+- Dashboard: run `npm run dev:login` and open the link it prints. It works for one hour.
+- Handoff inbox: use the button on the dashboard, in the same tab.
 - Health: http://localhost:3000/health
 
 ## 4. Test

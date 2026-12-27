@@ -1,4 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
+import { SessionSigner } from '../src/api/session.js';
 import { loadConfig } from '../src/config.js';
 import { createLogger } from '../src/logger.js';
 
@@ -11,13 +12,17 @@ export function testEnv(over: Record<string, string> = {}): NodeJS.ProcessEnv {
   return {
     APP_MODE: 'test', DEMO_STORE_ID: DEMO, WA_TEST_RECIPIENT_ALLOWLIST: PHONE,
     DATABASE_URL: 'postgres://unused', FIELD_ENCRYPTION_KEY: KEY_A, PHONE_HASH_KEY: KEY_B,
-    SALLA_CLIENT_ID: 'cid', SALLA_CLIENT_SECRET: 'csecret', SALLA_WEBHOOK_SECRET: 'whsecret',
+    SALLA_CLIENT_ID: 'cid', SALLA_CLIENT_SECRET: 'csecret', SALLA_WEBHOOK_SECRET: 'whsecret', SALLA_APP_ID: 'app-1', SALLA_INTROSPECT_URL: 'https://api.salla.test/introspect',
     SALLA_API_BASE: 'https://api.salla.test/admin/v2', SALLA_OAUTH_TOKEN_URL: 'https://accounts.salla.test/oauth2/token',
     META_GRAPH_BASE: 'https://graph.meta.test/v23.0', META_APP_SECRET: 'appsecret', META_WEBHOOK_VERIFY_TOKEN: 'verifyme',
     WA_PHONE_NUMBER_ID: '111', WA_ACCESS_TOKEN: 'watoken', ...over,
   };
 }
 export const testConfig = (over: Record<string, string> = {}) => loadConfig(testEnv(over));
+/** A signed-in staff member of the demo store. */
+export const staffHeaders = (userId = '77') => ({
+  authorization: `Bearer ${new SessionSigner(KEY_A).issue(DEMO, userId)}`,
+});
 export const silentLog = () => createLogger('silent');
 
 export const sallaSig = (raw: string, secret = 'whsecret') => createHmac('sha256', secret).update(raw).digest('hex');

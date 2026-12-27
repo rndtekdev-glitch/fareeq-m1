@@ -28,6 +28,7 @@ Status: `OPEN` (not checked) · `DOCS` (seen in official docs, not yet in a real
 | V19 | Production key management: per-store data keys wrapped by a KMS | `src/lib/crypto.ts` | OPEN (design) | Decide cloud + region (PDPL) | R1 dev uses one env key |
 | V20 | Total number of apps on the Salla App Store (~832?) | — (business) | OPEN | apps.salla.sa in a browser, or Salla partner support | From PRD |
 | V21 | COD share of Salla orders (SME stores) | — (business) | OPEN | Ask Salla partner team; measure on pilots | Sources disagree (72% shoppers vs 8% value) |
+| V22 | Embedded login: `POST https://api.salla.dev/exchange-authority/v1/introspect`, header `S-Source: <app id>`, body `{token}`; answer has `merchant_id`, `user_id`, `exp` (date text) | `src/api/session.ts` | DOCS | Open the app inside the demo store dashboard | docs.salla.dev/embedded-sdk/authentication.md, 2026-12-28. Token lifetime is not documented. Salla's own SDK also sends `env`, `iss`, `subject`; the docs do not ask for them |
 
 ## Change history
 - 2026-11-24 — created with M1 code (Phase 3 start).

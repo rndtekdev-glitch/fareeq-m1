@@ -138,6 +138,7 @@ Fareeq cannot complete COD, voice, or handoff flows without these services.
 | `SALLA_CLIENT_ID` | App client id |
 | `SALLA_CLIENT_SECRET` | App client secret |
 | `SALLA_WEBHOOK_SECRET` | Verifies `X-Salla-Signature` on incoming webhooks |
+| `SALLA_APP_ID` | App ID from the Partner Portal. Dashboard login does not work without it |
 | `SALLA_API_BASE` | Default `https://api.salla.dev/admin/v2` |
 | `SALLA_OAUTH_TOKEN_URL` | Default `https://accounts.salla.sa/oauth2/token` |
 | `DEMO_STORE_ID` | Merchant id of the demo store. Other stores are ignored. |
@@ -314,7 +315,7 @@ The script starts the local Postgres container, applies pending migrations, and 
 It builds the API, maintained agent-toggle module, and handoff inbox script first; the generated Next.js dashboard files are not edited.
 The standalone handoff inbox is maintained in `src/ui/` and served by Fastify; it does not modify `public/_next`.
 
-Human handoff endpoints (same demo-store Bearer gate as the dashboard):
+Human handoff endpoints (they need the same session as the dashboard):
 
 - `GET /app-api/v1/handoffs` and `GET /app-api/v1/handoffs/:id`
 - `POST /app-api/v1/handoffs/:id/claim`
@@ -322,7 +323,7 @@ Human handoff endpoints (same demo-store Bearer gate as the dashboard):
 - `POST /app-api/v1/handoffs/:id/resolve` to explicitly resume automation
 - `GET/PUT /app-api/v1/agents/r5-human-handoff/settings` to read or set the optional staff WhatsApp recipient
 
-The current demo API attributes staff actions to `merchant@demo.com`; it is not production staff authentication. Staff notifications use the existing WhatsApp integration and are sent only to a configured, allowlisted number. Migration `006_human_handoff.sql` creates the persisted conversation and handoff schema.
+Staff actions record the signed-in Salla user, for example `salla:987654`. Staff notifications use the existing WhatsApp integration and are sent only to a configured, allowlisted number. Migration `006_human_handoff.sql` creates the persisted conversation and handoff schema.
 
 Press Ctrl+C to stop the API and worker. The Postgres container remains running.
 
@@ -336,13 +337,13 @@ curl -I http://localhost:3000/
 # dashboard HTML
 
 curl -i http://localhost:3000/app-api/v1/dashboard
-# 401 Missing token
+# 401 Please sign in from your Salla dashboard
 
-curl -H "Authorization: Bearer local-check" http://localhost:3000/app-api/v1/dashboard
-# JSON with agents, approvals, staffCallList
+npm run dev:login
+# prints a link to the dashboard that works for one hour
 ```
 
-Open `http://localhost:3000` in a browser.
+Open the printed link in a browser. It only works with a local database.
 
 ### 5.4 Public tunnel for Salla and Meta webhooks
 
@@ -432,6 +433,7 @@ Required:
 - `SALLA_CLIENT_ID`
 - `SALLA_CLIENT_SECRET`
 - `SALLA_WEBHOOK_SECRET`
+- `SALLA_APP_ID`
 - `SALLA_API_BASE`
 - `SALLA_OAUTH_TOKEN_URL`
 - `META_GRAPH_BASE`

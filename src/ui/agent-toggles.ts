@@ -115,7 +115,6 @@ async function persistAgentState(
     const response = await fetch(`/app-api/v1/agents/${agentId}`, {
       method: 'PATCH',
       headers: {
-        Authorization: 'Bearer demo-token',
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ enabled }),
@@ -241,9 +240,7 @@ function setTextIfChanged(element: HTMLElement, value: string): void {
 
 async function loadReviewLink(input: HTMLInputElement): Promise<void> {
   try {
-    const response = await fetch(THANK_YOU_SETTINGS_URL, {
-      headers: { Authorization: 'Bearer demo-token' },
-    });
+    const response = await fetch(THANK_YOU_SETTINGS_URL);
     const result: unknown = await response.json().catch(() => null);
     if (
       !response.ok ||
@@ -282,7 +279,6 @@ async function saveReviewLink(input: HTMLInputElement, button: HTMLButtonElement
     const response = await fetch(THANK_YOU_SETTINGS_URL, {
       method: 'PUT',
       headers: {
-        Authorization: 'Bearer demo-token',
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ reviewLink }),

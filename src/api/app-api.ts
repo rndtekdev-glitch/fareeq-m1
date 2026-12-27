@@ -7,11 +7,14 @@ import type { HandoffSummaryRow, Repo } from '../db/types.js';
 import { normalizePhone, type FieldCrypto } from '../lib/crypto.js';
 import type { Logger } from '../logger.js';
 import type { WhatsAppClient } from '../whatsapp/client.js';
+import type { SessionSigner } from './session.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
-    /** Demo-store identifier resolved by the existing Bearer gate. */
+    /** Internal store ID of the signed-in session. */
     storeId: number;
+    /** Signed-in Salla user, as written to the audit log. */
+    actor: string;
   }
 }
 
@@ -46,15 +49,14 @@ const handoffSettingsBodySchema = z.object({
   staffPhone: z.union([z.string().trim().max(40), z.literal(''), z.null()]),
 });
 
-const DEMO_CLAIM_IDENTITY = 'merchant@demo.com';
-
-function formatHandoffSummary(crypto: FieldCrypto, handoff: HandoffSummaryRow) {
+function formatHandoffSummary(crypto: FieldCrypto, handoff: HandoffSummaryRow, actor: string) {
   return {
     id: handoff.id,
     status: handoff.status,
     customerPhone: crypto.decrypt(handoff.customerPhoneEnc),
     reason: crypto.decrypt(handoff.reasonEnc),
     claimedBy: handoff.claimedBy,
+    claimedByMe: handoff.claimedBy === actor,
     claimedAt: handoff.claimedAt?.toISOString() ?? null,
     notificationStatus: handoff.notificationStatus,
     createdAt: handoff.createdAt.toISOString(),
@@ -109,21 +111,26 @@ export async function appApiRoutes(
   log: Logger,
   crypto: FieldCrypto,
   wa: WhatsAppClient,
+  signer: SessionSigner,
 ): Promise<void> {
   fastify.decorateRequest('storeId', 0);
+  fastify.decorateRequest('actor', '');
 
-  // Security preHandler hook
+  // Every route below needs a session issued by POST /session (src/api/session.ts).
   fastify.addHook('preHandler', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       const token = extractBearerToken(request.headers.authorization);
-      if (!token) {
-        log.warn({ route: request.url }, 'app-api rejected: missing bearer token');
-        return reply.status(401).send({ error: 'Missing token' });
+      const claims = token ? signer.verify(token) : null;
+      if (!claims || claims.merchantId !== demoStoreId) {
+        log.warn({ route: request.routeOptions.url }, 'app-api rejected: no valid session');
+        return reply.status(401).send({ error: 'Please sign in from your Salla dashboard' });
       }
-      // Demo store binding for R1
-      const store = await repo.getStoreByMerchant(demoStoreId);
-      if (!store) return reply.status(404).send({ error: 'Store not found' });
+      const store = await repo.getStoreByMerchant(claims.merchantId);
+      if (store?.status !== 'active') {
+        return reply.status(403).send({ error: 'Fareeq is not active for this store' });
+      }
       request.storeId = store.id;
+      request.actor = `salla:${claims.userId}`;
     } catch (err: unknown) {
       log.error({ errorName: err instanceof Error ? err.name : 'UnknownError' }, 'app-api auth preHandler failed');
       return reply.status(500).send({ error: 'Internal server error' });
@@ -198,7 +205,7 @@ export async function appApiRoutes(
   fastify.get('/handoffs', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       const handoffs = await repo.listHandoffs(request.storeId);
-      return { handoffs: handoffs.map((handoff) => formatHandoffSummary(crypto, handoff)) };
+      return { handoffs: handoffs.map((handoff) => formatHandoffSummary(crypto, handoff, request.actor)) };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, 'GET /handoffs', request.storeId);
     }
@@ -210,7 +217,7 @@ export async function appApiRoutes(
       const handoff = await repo.getHandoff(request.storeId, id);
       if (!handoff) return reply.status(404).send({ error: 'Handoff not found' });
       return {
-        handoff: formatHandoffSummary(crypto, handoff),
+        handoff: formatHandoffSummary(crypto, handoff, request.actor),
         messages: handoff.messages.map((message) => ({
           id: message.id,
           direction: message.direction,
@@ -229,16 +236,16 @@ export async function appApiRoutes(
   fastify.post('/handoffs/:id/claim', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       const { id } = handoffIdParamSchema.parse(request.params);
-      const claimed = await repo.claimHandoff(request.storeId, id, DEMO_CLAIM_IDENTITY);
+      const claimed = await repo.claimHandoff(request.storeId, id, request.actor);
       if (!claimed) return reply.status(409).send({ error: 'Handoff is not available to claim' });
       await repo.audit({
         storeId: request.storeId,
-        actor: DEMO_CLAIM_IDENTITY,
+        actor: request.actor,
         action: 'handoff.claim',
         target: String(id),
         result: 'assigned',
       });
-      return { success: true, claimedBy: DEMO_CLAIM_IDENTITY };
+      return { success: true, claimedBy: request.actor };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, 'POST /handoffs/:id/claim', request.storeId);
     }
@@ -252,7 +259,7 @@ export async function appApiRoutes(
       const body = staffReplyBodySchema.parse(request.body);
       const handoff = await repo.getHandoff(request.storeId, id);
       if (!handoff) return reply.status(404).send({ error: 'Handoff not found' });
-      if (handoff.status !== 'assigned' || handoff.claimedBy !== DEMO_CLAIM_IDENTITY) {
+      if (handoff.status !== 'assigned' || handoff.claimedBy !== request.actor) {
         return reply.status(409).send({ error: 'Claim the handoff before replying' });
       }
 
@@ -294,7 +301,7 @@ export async function appApiRoutes(
       await repo.finishConversationMessage(reservedMessageId, 'sent', providerMessageId);
       await repo.audit({
         storeId: request.storeId,
-        actor: DEMO_CLAIM_IDENTITY,
+        actor: request.actor,
         action: 'handoff.reply',
         target: String(id),
         result: 'sent',
@@ -315,11 +322,11 @@ export async function appApiRoutes(
   fastify.post('/handoffs/:id/resolve', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       const { id } = handoffIdParamSchema.parse(request.params);
-      const resolved = await repo.resolveHandoff(request.storeId, id, DEMO_CLAIM_IDENTITY);
+      const resolved = await repo.resolveHandoff(request.storeId, id, request.actor);
       if (!resolved) return reply.status(409).send({ error: 'Handoff is already resolved or not found' });
       await repo.audit({
         storeId: request.storeId,
-        actor: DEMO_CLAIM_IDENTITY,
+        actor: request.actor,
         action: 'handoff.resolve',
         target: String(id),
         result: 'automation_resumed',
@@ -377,7 +384,7 @@ export async function appApiRoutes(
     try {
       const { id: actionRequestId } = idParamSchema.parse(request.params);
       const body = decideApprovalBodySchema.parse(request.body);
-      const success = await repo.decideApproval(request.storeId, actionRequestId, body.decision, 'merchant@demo.com');
+      const success = await repo.decideApproval(request.storeId, actionRequestId, body.decision, request.actor);
       if (!success) return reply.status(404).send({ error: 'Approval not found or already decided' });
       return { success: true, decision: body.decision };
     } catch (err: unknown) {

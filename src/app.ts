@@ -1,9 +1,9 @@
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
-import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { appApiRoutes } from './api/app-api.js';
+import { SessionSigner, sessionRoutes } from './api/session.js';
 import { CodService } from './cod/service.js';
 import type { Config } from './config.js';
 import type { Repo } from './db/types.js';
@@ -81,6 +81,10 @@ export function buildServices(
   return { crypto, tokens, salla, wa, cod, handler };
 }
 
+/** Must load before the dashboard bundle, which calls the API as soon as it starts. */
+const SESSION_SCRIPTS =
+  '<script src="/ui/salla-embedded-sdk.js"></script><script src="/ui/session.js"></script>';
+
 export async function buildApp(
   cfg: Config,
   repo: Repo,
@@ -88,20 +92,16 @@ export async function buildApp(
   log: Logger,
   crypto: FieldCrypto,
   wa: WhatsAppClient,
+  http: HttpOptions = {},
 ): Promise<FastifyInstance> {
+  const signer = new SessionSigner(cfg.FIELD_ENCRYPTION_KEY);
   const app = Fastify({
     logger: false,
     bodyLimit: 1024 * 1024,
   });
 
   try {
-    await app.register(cors, {
-      origin: true,
-      credentials: true,
-      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization'],
-    });
-
+    // No CORS headers: the dashboard calls this API from its own origin, so browsers refuse other sites.
     app.get('/health', async (): Promise<{ ok: boolean }> => ({ ok: true }));
 
     await app.register(async (scope): Promise<void> => {
@@ -117,10 +117,26 @@ export async function buildApp(
       });
     });
 
+    // Outside the App API scope below, because that scope already requires a session.
+    await app.register(
+      async (scope): Promise<void> => {
+        await sessionRoutes(scope, {
+          repo,
+          signer,
+          log,
+          sallaAppId: cfg.SALLA_APP_ID,
+          introspectUrl: cfg.SALLA_INTROSPECT_URL,
+          demoStoreId: cfg.DEMO_STORE_ID,
+          http,
+        });
+      },
+      { prefix: '/app-api/v1' },
+    );
+
     // App API routes
     await app.register(
       async (scope): Promise<void> => {
-        await appApiRoutes(scope, repo, cfg.DEMO_STORE_ID, log, crypto, wa);
+        await appApiRoutes(scope, repo, cfg.DEMO_STORE_ID, log, crypto, wa, signer);
       },
       { prefix: '/app-api/v1' },
     );
@@ -129,14 +145,38 @@ export async function buildApp(
     app.get('/', async (_request, reply) => {
       const index = await readFile(path.join(publicRoot, 'index.html'), 'utf8');
       const scriptTag = '<script type="module" src="/ui/agent-toggles.js"></script>';
-      if (!index.includes('</body>')) {
-        throw new Error('Dashboard index is missing its closing body tag');
+      if (!index.includes('</body>') || !index.includes('<head>')) {
+        throw new Error('Dashboard index is missing its head or closing body tag');
       }
       const inboxLink =
         '<a href="/inbox" style="position:fixed;right:1rem;bottom:1rem;z-index:1001;padding:.75rem 1rem;border-radius:.5rem;background:#173b78;color:#fff;text-decoration:none">Human Handoff Inbox</a>';
       return reply
         .type('text/html; charset=utf-8')
-        .send(index.replace('</body>', `${inboxLink}${scriptTag}</body>`));
+        .header('referrer-policy', 'no-referrer') // The URL carries Salla's token.
+        .send(
+          index
+            .replace('<head>', `<head>${SESSION_SCRIPTS}`)
+            .replace('</body>', `${inboxLink}${scriptTag}</body>`),
+        );
+    });
+
+    app.get('/ui/session.js', async (_request, reply) => {
+      const script = await readFile(path.join(process.cwd(), 'dist', 'ui', 'session.js'), 'utf8');
+      // tsc marks the file as a module, but it must run as a classic script before the dashboard.
+      return reply
+        .type('application/javascript; charset=utf-8')
+        .send(script.replace(/^export \{\};$/m, ''));
+    });
+
+    app.get('/ui/salla-embedded-sdk.js', async (_request, reply) => {
+      const sdk = await readFile(
+        path.join(process.cwd(), 'node_modules', '@salla.sa', 'embedded-sdk', 'dist', 'umd', 'index.js'),
+        'utf8',
+      );
+      // Browsers have no `process`. "production" also makes the SDK check who sent each message.
+      return reply
+        .type('application/javascript; charset=utf-8')
+        .send(sdk.replaceAll('process.env.NODE_ENV', '"production"'));
     });
 
     app.get('/ui/agent-toggles.js', async (_request, reply) => {
@@ -149,7 +189,10 @@ export async function buildApp(
 
     app.get('/inbox', async (_request, reply) => {
       const html = await readFile(path.join(process.cwd(), 'src', 'ui', 'handoff-inbox.html'), 'utf8');
-      return reply.type('text/html; charset=utf-8').send(html);
+      return reply
+        .type('text/html; charset=utf-8')
+        .header('referrer-policy', 'no-referrer')
+        .send(html.replace('<head>', `<head>${SESSION_SCRIPTS}`));
     });
 
     app.get('/ui/handoff-inbox.js', async (_request, reply) => {

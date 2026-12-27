@@ -9,7 +9,7 @@ import { PgBossQueue } from '../src/queue/queue.js';
 import { buildApp, buildServices } from '../src/app.js';
 import { InlineQueue } from '../src/queue/queue.js';
 import { assertDisposableTestDatabase } from './dbGuard.js';
-import { DEMO, fakeFetch, json, KEY_A, KEY_B, metaSig, PHONE, silentLog, testConfig } from './helpers.js';
+import { DEMO, fakeFetch, json, KEY_A, KEY_B, metaSig, PHONE, silentLog, testConfig, staffHeaders } from './helpers.js';
 
 const url = process.env.TEST_DATABASE_URL;
 
@@ -28,6 +28,7 @@ describe.skipIf(!url)('Postgres integration', () => {
       '005_seed_thank_you_agent.sql',
       '006_human_handoff.sql',
       '007_reliability_and_approvals.sql',
+      '008_release_demo_handoffs.sql',
     ]);
     expect(await migrate(pool)).toEqual([]); // second run applies nothing
   });
@@ -156,12 +157,12 @@ describe.skipIf(!url)('Postgres integration', () => {
     ])).filter(Boolean)).toHaveLength(1);
     await repo.finishHandoffNotification(handoffId, 'skipped');
 
-    expect(await repo.claimHandoff(store.id, handoffId, 'merchant@demo.com')).toBe(true);
+    expect(await repo.claimHandoff(store.id, handoffId, 'salla:77')).toBe(true);
     expect(await repo.claimHandoff(store.id, handoffId, 'other@demo.com')).toBe(false);
     const detail = await repo.getHandoff(store.id, handoffId);
     expect(detail?.messages).toHaveLength(1);
     expect(crypto.decrypt(detail!.messages[0]!.bodyEnc)).toBe('Please connect me to a human');
-    expect(await repo.resolveHandoff(store.id, handoffId, 'merchant@demo.com')).toBe(true);
+    expect(await repo.resolveHandoff(store.id, handoffId, 'salla:77')).toBe(true);
     expect(await repo.getOpenHandoff(store.id, conversation.id)).toBeNull();
   });
 
@@ -175,7 +176,7 @@ describe.skipIf(!url)('Postgres integration', () => {
     queue.setHandler(svc.handler);
     const app = await buildApp(cfg, repo, queue, silentLog(), svc.crypto, svc.wa);
     const store = await repo.upsertStore(DEMO);
-    const headers = { authorization: 'Bearer demo-token' };
+    const headers = staffHeaders();
     const post = (path: string, payload: object = {}) =>
       app.inject({ method: 'POST', url: `/app-api/v1/handoffs${path}`, headers, payload });
     const inbound = (id: string, text: string) => {

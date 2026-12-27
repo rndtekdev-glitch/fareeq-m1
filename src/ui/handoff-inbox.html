@@ -28,6 +28,7 @@
       .message.inbound { background: #f0f2f6; }
       .message.outbound { background: #e8f3ed; justify-self: end; }
       #reply-form { display: grid; gap: 8px; }
+      #reply-form[hidden] { display: none; }
       #reply-form textarea { min-height: 76px; resize: vertical; }
       #status { min-height: 1.5em; }
       [role="alert"] { color: #9d1c1c; }
@@ -52,7 +53,6 @@
         <strong>Human Handoff agent</strong>
         <div id="agent-state" class="muted">Loading agent state…</div>
         <button id="agent-toggle" type="button" aria-pressed="false" disabled>Loading…</button>
-        <div class="muted">Demo mode: staff actions are attributed to merchant@demo.com.</div>
       </div>
       <form id="staff-phone-form">
         <label for="staff-phone">

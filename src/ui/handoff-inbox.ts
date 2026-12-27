@@ -1,13 +1,12 @@
 const API = '/app-api/v1';
 const AGENT_ID = 'r5-human-handoff';
-const DEMO_ACTOR = 'merchant@demo.com';
 
 interface Handoff {
   id: number;
   status: 'pending' | 'assigned' | 'resolved';
   customerPhone: string;
   reason: string;
-  claimedBy: string | null;
+  claimedByMe: boolean;
   claimedAt: string | null;
   notificationStatus: string;
   createdAt: string;
@@ -64,7 +63,7 @@ function readHandoff(value: unknown): Handoff {
     status,
     customerPhone: readString(value.customerPhone, 'customerPhone'),
     reason: readString(value.reason, 'reason'),
-    claimedBy: typeof value.claimedBy === 'string' ? value.claimedBy : null,
+    claimedByMe: value.claimedByMe === true,
     claimedAt: typeof value.claimedAt === 'string' ? value.claimedAt : null,
     notificationStatus: readString(value.notificationStatus, 'notificationStatus'),
     createdAt: readString(value.createdAt, 'createdAt'),
@@ -107,7 +106,6 @@ async function request(path: string, init: RequestInit = {}): Promise<unknown> {
     ...init,
     signal: AbortSignal.timeout(15000),
     headers: {
-      Authorization: 'Bearer demo-token',
       ...(init.body ? { 'Content-Type': 'application/json' } : {}),
       ...init.headers,
     },
@@ -246,7 +244,7 @@ function renderActions(handoff: Handoff): void {
       announce(`Conversation #${handoff.id} claimed.`);
       await refresh();
     });
-  } else if (handoff.status === 'assigned' && handoff.claimedBy === DEMO_ACTOR) {
+  } else if (handoff.status === 'assigned' && handoff.claimedByMe) {
     replyForm.hidden = false;
     addActionButton('Resolve / return to automation', async () => {
       await request(`/handoffs/${handoff.id}/resolve`, { method: 'POST', body: '{}' });
