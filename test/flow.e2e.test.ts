@@ -2,9 +2,10 @@
 import { describe, expect, it } from 'vitest';
 import pino from 'pino';
 import { buildApp, buildServices } from '../src/app.js';
+import { THANK_YOU_MESSAGE } from '../src/agents/templates.js';
 import { MemoryRepo } from '../src/db/memoryRepo.js';
 import { InlineQueue } from '../src/queue/queue.js';
-import { DEMO, fakeFetch, json, metaSig, orderCreatedBody, PHONE, sallaSig, silentLog, testConfig } from './helpers.js';
+import { DEMO, fakeFetch, json, metaSig, orderCreatedBody, PHONE, sallaSig, silentLog, testConfig, staffHeaders } from './helpers.js';
 
 async function setup(cfgOver: Record<string, string> = {}, logOverride?: ReturnType<typeof silentLog>) {
   const cfg = testConfig(cfgOver);
@@ -14,9 +15,10 @@ async function setup(cfgOver: Record<string, string> = {}, logOverride?: ReturnT
     { match: (u) => u.includes('/orders/') , reply: () => json({ status: 200, success: true }) },
   ]);
   const log = logOverride ?? silentLog();
-  const svc = buildServices(cfg, repo, log, { fetchFn: ff.fn, sleep: async () => {} });
-  const queue = new InlineQueue(svc.handler);
-  const app = await buildApp(cfg, repo, queue, log, svc.crypto);
+  const queue = new InlineQueue();
+  const svc = buildServices(cfg, repo, log, queue, { fetchFn: ff.fn, sleep: async () => {} });
+  queue.setHandler(svc.handler);
+  const app = await buildApp(cfg, repo, queue, log, svc);
   const postSalla = (body: unknown, sig?: string) => {
     const raw = JSON.stringify(body);
     return app.inject({ method: 'POST', url: '/webhooks/salla', payload: raw, headers: { 'content-type': 'application/json', 'x-salla-signature': sig ?? sallaSig(raw), 'x-salla-security-strategy': 'Signature' } });
@@ -27,7 +29,24 @@ async function setup(cfgOver: Record<string, string> = {}, logOverride?: ReturnT
   };
   const authorize = () => postSalla({ event: 'app.store.authorize', merchant: Number(DEMO), created_at: '2026-11-24 11:00:00', data: { access_token: 'ACC', refresh_token: 'REF', expires: Math.floor(Date.now() / 1000) + 14 * 86400 } });
   const tap = (buttonId: string, msgId = 'wamid.in1', from = PHONE) => postMeta({ entry: [{ changes: [{ value: { messages: [{ id: msgId, from, type: 'interactive', interactive: { button_reply: { id: buttonId } } }] } }] }] });
-  return { app, repo, ff, postSalla, postMeta, authorize, tap };
+  return { app, repo, ff, svc, queue, postSalla, postMeta, authorize, tap };
+}
+
+function orderDeliveredBody(
+  orderId: number,
+  status = 'delivered',
+  createdAt = '2026-11-24 12:00:00',
+) {
+  return {
+    event: 'order.status.updated',
+    merchant: Number(DEMO),
+    created_at: createdAt,
+    data: {
+      id: orderId,
+      status: { name: status },
+      customer: { mobile: PHONE },
+    },
+  };
 }
 
 describe('M1 demo flow', () => {
@@ -74,6 +93,450 @@ describe('M1 demo flow', () => {
     await t.tap(`cod:confirm:${flowId}`);
     const status = t.ff.calls.find((c) => c.url.endsWith('/orders/987654/status'));
     expect(status?.body).toEqual({ slug: 'in_progress' });
+  });
+
+  it('persists the COD toggle and skips new orders while paused', async () => {
+    const t = await setup();
+    await t.authorize();
+
+    const paused = await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/r1-cod-confirmation',
+      headers: staffHeaders(),
+      payload: { enabled: false },
+    });
+    expect(paused.statusCode).toBe(200);
+    expect(paused.json()).toMatchObject({ success: true, enabled: false });
+
+    const agents = await t.app.inject({
+      method: 'GET',
+      url: '/app-api/v1/agents',
+      headers: staffHeaders(),
+    });
+    expect(agents.json().agents).toContainEqual(
+      expect.objectContaining({ id: 'r1-cod-confirmation', status: 'paused' }),
+    );
+
+    expect((await t.postSalla(orderCreatedBody())).statusCode).toBe(200);
+    expect(t.repo.flows.size).toBe(0);
+    expect(t.ff.calls.filter((call) => call.url.includes('/messages'))).toHaveLength(0);
+
+    const resumed = await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/r1-cod-confirmation',
+      headers: staffHeaders(),
+      payload: { enabled: true },
+    });
+    expect(resumed.statusCode).toBe(200);
+    expect((await t.postSalla(orderCreatedBody({ id: 987655 }))).statusCode).toBe(200);
+    expect(t.repo.flows.size).toBe(1);
+    expect(t.ff.calls.filter((call) => call.url.includes('/messages'))).toHaveLength(1);
+  });
+
+  it('allows enabling the implemented human handoff agent', async () => {
+    const t = await setup();
+    await t.authorize();
+
+    const response = await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/r5-human-handoff',
+      headers: staffHeaders(),
+      payload: { enabled: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ success: true, enabled: true });
+  });
+
+  it('does not create a handoff while the agent is paused and tells the customer clearly', async () => {
+    const t = await setup();
+    await t.authorize();
+    const response = await t.postMeta({
+      entry: [{
+        changes: [{
+          value: {
+            messages: [{
+              id: 'wamid.handoff-disabled',
+              from: PHONE,
+              type: 'text',
+              text: { body: 'Please connect me to a human agent' },
+            }],
+          },
+        }],
+      }],
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(t.repo.handoffs.size).toBe(0);
+    const sent = t.ff.calls.find((call) => call.url.includes('/messages'))?.body.text.body;
+    expect(sent).toContain('Human handoff is paused');
+    expect(sent).toContain('has not been forwarded');
+  });
+
+  it('sends an honest fallback if the persisted handoff cannot be queued', async () => {
+    const t = await setup();
+    await t.authorize();
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/r5-human-handoff',
+      headers: staffHeaders(),
+      payload: { enabled: true },
+    });
+    const originalSend = t.queue.send.bind(t.queue);
+    t.queue.send = async (name, data) => {
+      if (name === 'handoff.notify') throw new Error('simulated notification enqueue failure');
+      await originalSend(name, data);
+    };
+
+    expect((await t.postMeta({
+      entry: [{
+        changes: [{
+          value: {
+            messages: [{
+              id: 'wamid.handoff-enqueue-fail',
+              from: PHONE,
+              type: 'text',
+              text: { body: 'I need a human' },
+            }],
+          },
+        }],
+      }],
+    })).statusCode).toBe(200);
+
+    expect(t.repo.handoffs.size).toBe(1);
+    const customerMessage = t.ff.calls.find((call) => call.url.includes('/messages'))?.body.text.body;
+    expect(customerMessage).toContain('could not confirm routing');
+    expect(customerMessage).not.toContain('Your request is in the store inbox');
+  });
+
+  it('scopes handoff reads to the store resolved by the API Bearer gate', async () => {
+    const t = await setup();
+    await t.authorize();
+    const otherStore = await t.repo.upsertStore('other-handoff-store');
+    const otherConversation = await t.repo.getOrCreateConversation(
+      otherStore.id,
+      t.svc.crypto.encrypt('966500000088'),
+      t.svc.crypto.hashPhone('966500000088'),
+    );
+    const { handoff } = await t.repo.createHandoff({
+      storeId: otherStore.id,
+      conversationId: otherConversation.id,
+      sourceMessageId: 'wamid.other-store',
+      reasonEnc: t.svc.crypto.encrypt('other store handoff'),
+    });
+
+    const headers = staffHeaders();
+    const list = await t.app.inject({ method: 'GET', url: '/app-api/v1/handoffs', headers });
+    expect(list.json().handoffs).toHaveLength(0);
+    const detail = await t.app.inject({
+      method: 'GET',
+      url: `/app-api/v1/handoffs/${handoff.id}`,
+      headers,
+    });
+    expect(detail.statusCode).toBe(404);
+    expect((await t.app.inject({ method: 'GET', url: '/app-api/v1/handoffs' })).statusCode).toBe(401);
+  });
+
+  it('routes a handoff through the inbox, staff reply, pause, and explicit automation resume', async () => {
+    const staffPhone = '966500000002';
+    const t = await setup({ WA_TEST_RECIPIENT_ALLOWLIST: `${PHONE},${staffPhone}` });
+    await t.authorize();
+    const headers = staffHeaders();
+
+    expect((await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/r5-human-handoff',
+      headers,
+      payload: { enabled: true },
+    })).statusCode).toBe(200);
+    const savedSettings = await t.app.inject({
+      method: 'PUT',
+      url: '/app-api/v1/agents/r5-human-handoff/settings',
+      headers,
+      payload: { staffPhone: `+${staffPhone}` },
+    });
+    expect(savedSettings.statusCode).toBe(200);
+    expect(await t.repo.getHandoffStaffPhoneEnc(1)).not.toContain(staffPhone);
+
+    const handoffMessage = {
+      entry: [{
+        changes: [{
+          value: {
+            messages: [{
+              id: 'wamid.handoff-full-path',
+              from: PHONE,
+              type: 'text',
+              text: { body: 'Please connect me to a human agent' },
+            }],
+          },
+        }],
+      }],
+    };
+    expect((await t.postMeta(handoffMessage)).statusCode).toBe(200);
+    expect(t.repo.handoffs.size).toBe(1);
+    expect(t.repo.conversations.size).toBe(1);
+    expect(t.repo.conversationMessages.size).toBe(2);
+    const messagesAfterHandoff = t.ff.calls.filter((call) => call.url.includes('/messages'));
+    expect(messagesAfterHandoff).toHaveLength(2);
+    expect(messagesAfterHandoff[0]!.body.to).toBe(staffPhone);
+    expect(messagesAfterHandoff[1]!.body.to).toBe(PHONE);
+    expect(messagesAfterHandoff[1]!.body.text.body).toContain('store inbox');
+
+    const list = await t.app.inject({
+      method: 'GET',
+      url: '/app-api/v1/handoffs',
+      headers,
+    });
+    expect(list.statusCode).toBe(200);
+    expect(list.json().handoffs).toHaveLength(1);
+    expect(list.json().handoffs[0]).toMatchObject({
+      status: 'pending',
+      customerPhone: PHONE,
+      reason: 'Please connect me to a human agent',
+      notificationStatus: 'sent',
+    });
+
+    const handoffId = list.json().handoffs[0].id as number;
+    const detail = await t.app.inject({
+      method: 'GET',
+      url: `/app-api/v1/handoffs/${handoffId}`,
+      headers,
+    });
+    expect(detail.json().messages).toHaveLength(2);
+
+    const claimed = await t.app.inject({
+      method: 'POST',
+      url: `/app-api/v1/handoffs/${handoffId}/claim`,
+      headers,
+    });
+    expect(claimed.statusCode).toBe(200);
+
+    await t.postMeta({
+      entry: [{
+        changes: [{
+          value: {
+            messages: [{
+              id: 'wamid.handoff-paused-message',
+              from: PHONE,
+              type: 'text',
+              text: { body: 'Is anyone there?' },
+            }],
+          },
+        }],
+      }],
+    });
+    expect(t.ff.calls.filter((call) => call.url.includes('/messages'))).toHaveLength(2);
+    expect(t.repo.conversationMessages.size).toBe(3);
+
+    const staffReply = await t.app.inject({
+      method: 'POST',
+      url: `/app-api/v1/handoffs/${handoffId}/replies`,
+      headers,
+      payload: { clientMessageId: 'reply-client-id-0001', text: 'Hello, how can we help?' },
+    });
+    expect(staffReply.statusCode).toBe(200);
+    const sentReply = t.ff.calls.filter((call) => call.url.includes('/messages'))[2]!;
+    expect(sentReply.body.to).toBe(PHONE);
+    expect(sentReply.body.text.body).toBe('Hello, how can we help?');
+    const duplicateReply = await t.app.inject({
+      method: 'POST',
+      url: `/app-api/v1/handoffs/${handoffId}/replies`,
+      headers,
+      payload: { clientMessageId: 'reply-client-id-0001', text: 'Hello, how can we help?' },
+    });
+    expect(duplicateReply.json()).toMatchObject({ success: true, duplicate: true });
+    expect(t.ff.calls.filter((call) => call.url.includes('/messages'))).toHaveLength(3);
+
+    const resolved = await t.app.inject({
+      method: 'POST',
+      url: `/app-api/v1/handoffs/${handoffId}/resolve`,
+      headers,
+    });
+    expect(resolved.statusCode).toBe(200);
+    await t.postMeta({
+      entry: [{
+        changes: [{
+          value: {
+            messages: [{
+              id: 'wamid.handoff-resumed-message',
+              from: PHONE,
+              type: 'text',
+              text: { body: 'Hello again' },
+            }],
+          },
+        }],
+      }],
+    });
+    expect(t.ff.calls.filter((call) => call.url.includes('/messages'))).toHaveLength(4);
+    expect(t.repo.handoffs.get(handoffId)?.status).toBe('resolved');
+
+    const inbox = await t.app.inject({ method: 'GET', url: '/inbox' });
+    expect(inbox.statusCode).toBe(200);
+    expect(inbox.body).toContain('/ui/handoff-inbox.js');
+  });
+
+  it('does not duplicate handoffs or customer/staff messages on webhook delivery and worker retry', async () => {
+    const t = await setup();
+    await t.authorize();
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/r5-human-handoff',
+      headers: staffHeaders(),
+      payload: { enabled: true },
+    });
+
+    const originalMarkEvent = t.repo.markEvent.bind(t.repo);
+    let failAfterSideEffects = true;
+    t.repo.markEvent = async (eventId, status) => {
+      if (t.repo.events.get(eventId)?.source === 'meta' && failAfterSideEffects) {
+        failAfterSideEffects = false;
+        throw new Error('simulated worker retry after message sends');
+      }
+      await originalMarkEvent(eventId, status);
+    };
+    const body = {
+      entry: [{
+        changes: [{
+          value: {
+            messages: [{
+              id: 'wamid.handoff-retry',
+              from: PHONE,
+              type: 'text',
+              text: { body: 'I need a human' },
+            }],
+          },
+        }],
+      }],
+    };
+
+    expect((await t.postMeta(body)).statusCode).toBe(500);
+    const eventId = [...t.repo.events.values()].find((event) => event.source === 'meta')!.id;
+    await t.svc.handler('meta.event', { eventId });
+    expect((await t.postMeta(body)).statusCode).toBe(200);
+    expect(t.repo.handoffs.size).toBe(1);
+    expect(t.repo.conversationMessages.size).toBe(2);
+    expect(t.ff.calls.filter((call) => call.url.includes('/messages'))).toHaveLength(1);
+  });
+
+  it('pauses and resumes the post-delivery thank-you agent', async () => {
+    const t = await setup();
+    await t.authorize();
+
+    const paused = await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/l1-thank-you',
+      headers: staffHeaders(),
+      payload: { enabled: false },
+    });
+    expect(paused.statusCode).toBe(200);
+    await t.postSalla(orderDeliveredBody(1001));
+    expect(t.ff.calls.filter((call) => call.url.includes('/messages'))).toHaveLength(0);
+    expect(t.repo.thankYouDeliveries.size).toBe(0);
+
+    const resumed = await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/l1-thank-you',
+      headers: staffHeaders(),
+      payload: { enabled: true },
+    });
+    expect(resumed.statusCode).toBe(200);
+    await t.postSalla(orderDeliveredBody(1002));
+    const sends = t.ff.calls.filter((call) => call.url.includes('/messages'));
+    expect(sends).toHaveLength(1);
+    expect(sends[0]!.body.text.body).toBe(THANK_YOU_MESSAGE);
+  });
+
+  it('sends a review request only with a valid per-store review link', async () => {
+    const t = await setup();
+    await t.authorize();
+    const headers = staffHeaders();
+    const reviewLink = 'https://shop.example/reviews';
+
+    const saved = await t.app.inject({
+      method: 'PUT',
+      url: '/app-api/v1/agents/l1-thank-you/settings',
+      headers,
+      payload: { reviewLink },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json()).toMatchObject({ success: true, reviewLink });
+    const loaded = await t.app.inject({
+      method: 'GET',
+      url: '/app-api/v1/agents/l1-thank-you/settings',
+      headers,
+    });
+    expect(loaded.json()).toEqual({ reviewLink });
+
+    await t.postSalla(orderDeliveredBody(1003));
+    const sentText = t.ff.calls.find((call) => call.url.includes('/messages'))?.body.text.body;
+    expect(sentText).toContain(THANK_YOU_MESSAGE);
+    expect(sentText).toContain(reviewLink);
+
+    const cleared = await t.app.inject({
+      method: 'PUT',
+      url: '/app-api/v1/agents/l1-thank-you/settings',
+      headers,
+      payload: { reviewLink: '' },
+    });
+    expect(cleared.json()).toMatchObject({ success: true, reviewLink: null });
+    await t.postSalla(orderDeliveredBody(1004));
+    const sends = t.ff.calls.filter((call) => call.url.includes('/messages'));
+    expect(sends).toHaveLength(2);
+    expect(sends[1]!.body.text.body).toBe(THANK_YOU_MESSAGE);
+    expect(sends[1]!.body.text.body).not.toContain('https://');
+  });
+
+  it('rejects non-HTTPS review links', async () => {
+    const t = await setup();
+    await t.authorize();
+    const response = await t.app.inject({
+      method: 'PUT',
+      url: '/app-api/v1/agents/l1-thank-you/settings',
+      headers: staffHeaders(),
+      payload: { reviewLink: 'http://shop.example/reviews' },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(await t.repo.getThankYouReviewLink(1)).toBeNull();
+  });
+
+  it('does not resend the post-delivery message for the same order across webhook retries', async () => {
+    const t = await setup();
+    await t.authorize();
+
+    await t.postSalla(orderDeliveredBody(1005, 'delivered', '2026-11-24 12:00:00'));
+    await t.postSalla(orderDeliveredBody(1005, 'delivered', '2026-11-24 12:01:00'));
+
+    expect(t.ff.calls.filter((call) => call.url.includes('/messages'))).toHaveLength(1);
+    expect(t.repo.thankYouDeliveries.get('1:l1-thank-you:1005')).toBe('sent');
+  });
+
+  it('does not resend if a worker retries after WhatsApp accepted the message', async () => {
+    const t = await setup();
+    await t.authorize();
+    const finish = t.repo.finishThankYouDelivery.bind(t.repo);
+    let failOnce = true;
+    t.repo.finishThankYouDelivery = async (storeId, orderId, status) => {
+      if (status === 'sent' && failOnce) {
+        failOnce = false;
+        throw new Error('simulated delivery status write failure');
+      }
+      await finish(storeId, orderId, status);
+    };
+
+    const failedAttempt = await t.postSalla(orderDeliveredBody(1006));
+    expect(failedAttempt.statusCode).toBe(500);
+    const eventId = [...t.repo.events.values()].find((event) => event.event === 'order.status.updated')!.id;
+    await t.svc.handler('salla.event', { eventId });
+
+    expect(t.ff.calls.filter((call) => call.url.includes('/messages'))).toHaveLength(1);
+  });
+
+  it('serves the dashboard with the maintained agent-toggle module', async () => {
+    const t = await setup();
+    const response = await t.app.inject({ method: 'GET', url: '/' });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toContain('<script type="module" src="/ui/agent-toggles.js"></script>');
   });
 
   it('rejects bad signatures with 401 and stores nothing', async () => {

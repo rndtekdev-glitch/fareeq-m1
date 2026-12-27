@@ -59,6 +59,22 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
     (_req, body, done) => done(null, body),
   );
 
+  const enqueue = async (job: 'salla.event' | 'meta.event', eventId: number): Promise<void> => {
+    await d.queue.send(job, { eventId });
+    await d.repo.markEventQueued(eventId);
+  };
+
+  /**
+   * If the first delivery was stored but never reached the queue, the provider's retry
+   * must start the job; otherwise the event would be dropped as a duplicate.
+   */
+  const requeueIfLost = async (job: 'salla.event' | 'meta.event', key: string): Promise<boolean> => {
+    const eventId = await d.repo.findUnqueuedEvent(key);
+    if (eventId === null) return false;
+    await enqueue(job, eventId);
+    return true;
+  };
+
   const handleSallaWebhook = async (
     req: FastifyRequest,
     reply: FastifyReply,
@@ -109,20 +125,23 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
       });
 
       if (id === null) {
+        const requeued = await requeueIfLost('salla.event', key);
+        d.log.info({ event: eventName, merchant, requeued }, 'duplicate salla webhook');
         return reply.code(200).send({ ok: true, duplicate: true });
       }
 
       d.log.info(
-        { event: eventName, eventId: id, fields: fieldNames(record, 1) },
+        { event: eventName, merchant, eventId: id, fields: fieldNames(record, 1) },
         'salla webhook accepted',
       );
-      await d.queue.send('salla.event', { eventId: id });
+      await enqueue('salla.event', id);
       return reply.code(200).send({ ok: true });
     } catch (err: unknown) {
       d.log.error(
         {
           route: 'salla',
           event: eventName,
+          merchant,
           errorName: err instanceof Error ? err.name : 'UnknownError',
         },
         'failed to persist or enqueue salla webhook',
@@ -163,7 +182,6 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
           route: 'meta',
           isBuffer: Buffer.isBuffer(raw),
           hasSignature: Boolean(req.headers['x-hub-signature-256']),
-          secretLength: d.metaAppSecret?.length ?? 0,
         },
         'rejected: bad signature'
       );
@@ -198,9 +216,10 @@ export async function webhookRoutes(app: FastifyInstance, d: WebhookDeps): Promi
           { eventId: id, messageCount: messageIds.length, fields: fieldNames(body, 1) },
           'meta webhook accepted and queued',
         );
-        await d.queue.send('meta.event', { eventId: id });
+        await enqueue('meta.event', id);
       } else {
-        d.log.info({ key }, 'Duplicate Meta webhook event ignored (already processed)');
+        const requeued = await requeueIfLost('meta.event', key);
+        d.log.info({ requeued }, 'duplicate meta webhook');
       }
       return reply.code(200).send();
     } catch (err: unknown) {

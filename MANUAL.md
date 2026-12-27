@@ -27,6 +27,7 @@ Local URLs:
 - Salla webhook: `POST /webhook/salla` or `POST /webhooks/salla`
 - Meta webhook: `GET/POST /webhook/meta` or `GET/POST /webhooks/meta`
 - Dashboard API: `GET /app-api/v1/dashboard` (requires `Authorization: Bearer <token>`)
+- Human handoff inbox: `http://localhost:3000/inbox`
 
 Live API (current Railway domain):
 
@@ -99,21 +100,31 @@ Useful npm scripts:
 | Command | What it does |
 |---|---|
 | `npm install` | Install dependencies |
+| `npm run dev` | Start local PostgreSQL, apply migrations to localhost, and run the API, worker, and dashboard |
 | `npm run db:up` | Start local Postgres on port 5432 |
 | `npm run migrate` | Apply SQL files in `migrations/` |
 | `npm run dev:api` | Start the API with live reload |
 | `npm run dev:worker` | Start the worker with live reload |
-| `npm run build` | Compile TypeScript to `dist/` |
+| `npm run build` | Compile API and maintained dashboard modules to `dist/` |
 | `npm start` | Start the compiled API (`node dist/api.js`) |
 | `npm run start:worker` | Start the compiled worker |
 | `npm test` | Run unit tests |
 | `npm run typecheck` | Type-check without emitting files |
+| `npm run kill-switch -- status` | Show or change the emergency stop (section 8.1) |
 
 Migrations currently in the repo:
 
 1. `migrations/001_init.sql`
 2. `migrations/002_plugin_core.sql`
 3. `migrations/003_staff_call_list_view.sql`
+4. `migrations/004_seed_cod_agent.sql`
+5. `migrations/005_seed_thank_you_agent.sql`
+6. `migrations/006_human_handoff.sql`
+7. `migrations/007_reliability_and_approvals.sql`
+8. `migrations/008_release_demo_handoffs.sql`
+9. `migrations/009_cod_open_flows_index.sql`
+10. `migrations/010_agent_action_audit.sql`
+11. `migrations/011_run_approved_actions.sql`
 
 ---
 
@@ -132,6 +143,7 @@ Fareeq cannot complete COD, voice, or handoff flows without these services.
 | `SALLA_CLIENT_ID` | App client id |
 | `SALLA_CLIENT_SECRET` | App client secret |
 | `SALLA_WEBHOOK_SECRET` | Verifies `X-Salla-Signature` on incoming webhooks |
+| `SALLA_APP_ID` | App ID from the Partner Portal. Dashboard login does not work without it |
 | `SALLA_API_BASE` | Default `https://api.salla.dev/admin/v2` |
 | `SALLA_OAUTH_TOKEN_URL` | Default `https://accounts.salla.sa/oauth2/token` |
 | `DEMO_STORE_ID` | Merchant id of the demo store. Other stores are ignored. |
@@ -147,7 +159,7 @@ Fareeq cannot complete COD, voice, or handoff flows without these services.
    - Local: `https://<your-cloudflare-tunnel>/webhook/salla`
    - Live: `https://fareeq-m1-production-0b086471.up.railway.app/webhook/salla`
 4. Enable signature verification.
-5. Subscribe at least to `app.store.authorize`, `app.uninstalled`, and `order.created`.
+5. Subscribe at least to `app.store.authorize`, `app.uninstalled`, `order.created`, and `order.status.updated` (for the thank-you message).
 6. Grant `orders.read_write` so Fareeq can add tags.
 7. Install the app on the **demo store only**.
 8. Enable cash on delivery and shipping rates on the demo store, or checkout fails.
@@ -296,54 +308,34 @@ Keep the local database URL in `.env`. Do not point your laptop at Railway Postg
 
 `.env` is git-ignored. Railway does not read this file.
 
-### 5.2 Start PostgreSQL
+### 5.2 Start the local stack
 
-Start Docker Desktop first, then:
+Start Docker Desktop, then run the complete local stack from the repository root:
 
-```bash
-npm run db:up
-docker compose ps
+```powershell
+npm run dev
 ```
 
-The `db` service should be running on `5432`.
+The script starts the local Postgres container, applies pending migrations, and runs the API and worker with live reload. It refuses to run migrations unless `DATABASE_URL` points to localhost. The dashboard is served by the API at `http://localhost:3000` (or the configured `PORT`).
+It builds the API, maintained agent-toggle module, and handoff inbox script first; the generated Next.js dashboard files are not edited.
+The standalone handoff inbox is maintained in `src/ui/` and served by Fastify; it does not modify `public/_next`.
 
-If Compose fails with `network ... is ambiguous`, remove the unused duplicate network and start again:
+Human handoff endpoints (they need the same session as the dashboard):
 
-```bash
-docker network ls
-docker network rm <duplicate-network-id>
-npm run db:up
-```
+- `GET /app-api/v1/handoffs` and `GET /app-api/v1/handoffs/:id`
+- `POST /app-api/v1/handoffs/:id/claim`
+- `POST /app-api/v1/handoffs/:id/replies` with `clientMessageId` and `text`
+- `POST /app-api/v1/handoffs/:id/resolve` to explicitly resume automation
+- `POST /app-api/v1/approvals/:id/decide` with `decision`: `approved` or `rejected`
+- `POST /app-api/v1/staff-call-list/cod/:id/resolve` with `outcome`: `confirmed` or `cancel_requested`. It tags the Salla order
+- `POST /app-api/v1/staff-call-list/approval/:id/dismiss` to remove an expired approval
+- `GET/PUT /app-api/v1/agents/r5-human-handoff/settings` to read or set the optional staff WhatsApp recipient
 
-### 5.3 Migrate
+Staff actions record the signed-in Salla user, for example `salla:987654`. Staff notifications use the existing WhatsApp integration and are sent only to a configured, allowlisted number. Migration `006_human_handoff.sql` creates the persisted conversation and handoff schema.
 
-```bash
-npm run migrate
-```
+Press Ctrl+C to stop the API and worker. The Postgres container remains running.
 
-You should see migrations `001`, `002`, and `003` applied, or a message that the database is already up to date.
-
-### 5.4 Start the API and worker
-
-Terminal 1:
-
-```bash
-npm run dev:api
-```
-
-Expected log: `api listening (demo store only)`.
-
-Terminal 2:
-
-```bash
-npm run dev:worker
-```
-
-Expected log: `worker started (demo store only)`.
-
-The worker must stay running. The API can accept a webhook, but the worker sends WhatsApp messages and writes Salla tags.
-
-### 5.5 Sanity check
+### 5.3 Sanity check
 
 ```bash
 curl http://localhost:3000/health
@@ -353,15 +345,15 @@ curl -I http://localhost:3000/
 # dashboard HTML
 
 curl -i http://localhost:3000/app-api/v1/dashboard
-# 401 Missing token
+# 401 Please sign in from your Salla dashboard
 
-curl -H "Authorization: Bearer local-check" http://localhost:3000/app-api/v1/dashboard
-# JSON with agents, approvals, staffCallList
+npm run dev:login
+# prints a link to the dashboard that works for one hour
 ```
 
-Open `http://localhost:3000` in a browser.
+Open the printed link in a browser. It only works with a local database.
 
-### 5.6 Public tunnel for Salla and Meta webhooks
+### 5.4 Public tunnel for Salla and Meta webhooks
 
 Salla and Meta cannot call `localhost`. Start a Cloudflare quick tunnel:
 
@@ -382,7 +374,7 @@ Check the public health endpoint:
 curl https://<random>.trycloudflare.com/health
 ```
 
-### 5.7 Tests
+### 5.5 Tests
 
 ```bash
 npm test
@@ -396,13 +388,14 @@ docker compose up -d db_test
 
 Then point `TEST_DATABASE_URL` at `localhost:5433`.
 
-### 5.8 Local demo flow
+### 5.6 Local demo flow
 
 1. Confirm the API, worker, Postgres, and tunnel are running.
 2. Confirm Salla and Meta webhook URLs use the current tunnel.
 3. Place a cash-on-delivery order on the demo store, using an allowlisted test phone.
 4. The shopper should receive a WhatsApp confirm/cancel message.
 5. After the tap, the Salla order should receive `COD-confirmed` or `COD-cancel-requested`.
+6. To test the post-delivery agent, enable it in the dashboard and optionally save the store's HTTPS review link. An order whose status becomes delivered (not completed) sends the existing thank-you; it includes a review request only when that link is configured. Repeated events for the same order are suppressed.
 
 ---
 
@@ -448,6 +441,7 @@ Required:
 - `SALLA_CLIENT_ID`
 - `SALLA_CLIENT_SECRET`
 - `SALLA_WEBHOOK_SECRET`
+- `SALLA_APP_ID`
 - `SALLA_API_BASE`
 - `SALLA_OAUTH_TOKEN_URL`
 - `META_GRAPH_BASE`
@@ -524,7 +518,7 @@ The Railway `DATABASE_URL` is usually an internal hostname, so `railway run npm 
 node dist/db/migrate.js
 ```
 
-Confirm `001`, `002`, and `003` are applied.
+Confirm `001` to `011` are applied. Migrate before starting the new version.
 
 ### 6.8 Deploy the worker
 
@@ -590,13 +584,84 @@ flowchart LR
 | Webhooks never arrive locally | `cloudflared` is running, and Salla/Meta use the current tunnel URL. |
 | Webhook returns 401 | `SALLA_WEBHOOK_SECRET` or `META_APP_SECRET` does not match the portal. |
 | Events ignored | `DEMO_STORE_ID` does not match the store that sent the webhook. |
-| No WhatsApp message | Worker is running, the phone is on the allowlist and Meta test list, and `WA_ACCESS_TOKEN` has not expired. |
+| No WhatsApp message | Kill switch is off (`npm run kill-switch -- status`), worker is running, the phone is on the allowlist and Meta test list, and `WA_ACCESS_TOKEN` has not expired. |
 | Salla tag not written | App has `orders.read_write`, and the store token was saved after install. |
 | Store token missing after install | Check API logs for `app.store.authorize`, then uninstall and reinstall on the demo store. |
 | Checkout fails on the demo store | Enable cash on delivery and shipping rates. |
-| Dashboard shows 0 | Known issue: the static dashboard is not yet bound to live `/app-api/v1/dashboard` data. The API can still return data with a bearer token. |
+| Dashboard shows 0 | Older versions looked up the wrong store id. Deploy a version that includes `build/v1`. |
 | Railway build fails with no start command | `package.json` must contain `"start": "node dist/api.js"`. |
 | Railway API starts then crashes | A required Railway variable is missing, or migrations have not been run. |
+
+### 8.1 Emergency stop (kill switch)
+
+The command changes the database in `DATABASE_URL`. It works at once, without a restart.
+
+```bash
+npm run kill-switch -- status
+npm run kill-switch -- on global "wrong messages going out"
+npm run kill-switch -- on store <Salla merchant id> "why"
+npm run kill-switch -- on agent r1-cod-confirmation "why"
+npm run kill-switch -- off global
+```
+
+On Railway, SSH into the API service and use `node dist/tools/killSwitch.js on global "why"`.
+
+#### 8.1.1 Cart recovery (R2) switches
+
+R2 cart recovery is **off by default** on every store. It has two independent off-switches:
+
+- Per store, in the `cart_recovery_settings` table:
+  ```sql
+  INSERT INTO cart_recovery_settings (store_id, cart_recovery_enabled, cart_recovery_delay_minutes)
+  VALUES (<store id>, true, 30)
+  ON CONFLICT (store_id) DO UPDATE SET cart_recovery_enabled = EXCLUDED.cart_recovery_enabled;
+  ```
+  While `cart_recovery_enabled = false`, abandoned.cart events are logged and nothing is sent.
+- Globally, as an environment variable: set `CART_RECOVERY_KILL_SWITCH=true` and restart the API
+  and worker. While it is on, no cart recovery message goes out, whatever any store has set.
+
+Other R2 rules (also enforced by the code):
+
+- +30 minute delay (per store `cart_recovery_delay_minutes`). The cart state is re-checked
+  before sending; if an order was placed for the same cart, the send is cancelled.
+- Riyadh quiet hours: never between 22:00 and 09:00 local time. A send that falls inside is
+  deferred to 09:00.
+- PDPL marketing consent: `marketing_consent.granted = true` for that store+shopper. Without
+  consent, the send is logged ("no consent") and cancelled. COD confirmation is transactional
+  and is NOT gated by this consent.
+- One message per cart, ever. The `cart_recovery_sent_at` column is set when the message leaves;
+  a cart row with a value there is never resent.
+
+While it is on:
+
+- No WhatsApp message and no Salla change goes out. A global or store stop also stops staff replies and call-list answers. An agent stop does not stop staff.
+- Webhooks are still saved. Shopper answers are saved, and Salla gets them after the stop ends.
+- COD orders that arrive during the stop go to the staff call list after the normal waiting time.
+
+To see what agents did:
+
+```sql
+SELECT created_at, actor, agent_id, tool, target, decision, reason, result
+FROM audit_log WHERE action = 'agent.action' ORDER BY id DESC LIMIT 50;
+```
+
+`result` is `ok`, `failed`, `refused` or `waiting_for_approval`. `started` means the app stopped before it saved the result, so check whether the message arrived.
+
+### 8.2 Approved actions
+
+After staff press Approve, the worker checks the rules again and runs the action. It never runs one twice.
+
+| `action_requests.status` | Meaning |
+|---|---|
+| `pending` | Waiting for staff. After 24 hours it moves to the staff call list |
+| `approved` | Waiting for the worker. If the worker is off for more than an hour, the action is not run |
+| `executing` | Running now. After 10 minutes it shows as "not sure it worked" |
+| `executed` | Done |
+| `not_done` | It did not happen (a rule, the kill switch, or Salla/Meta said no). Staff can do it by hand |
+| `unclear` | It may have happened. **Check first**, then do it by hand if needed |
+| `rejected`, `expired`, `closed` | Finished without running |
+
+Do not set a row back to `approved` by hand if it is `unclear` or `executing`. The action could happen twice.
 
 ---
 

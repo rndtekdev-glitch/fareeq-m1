@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 /**
  * Safely compares two 64-character hex SHA-256 digests.
@@ -7,8 +7,8 @@ function safeEqualHex(expectedHex: string, receivedHex: string): boolean {
   if (!/^[0-9a-fA-F]{64}$/.test(receivedHex)) return false;
   if (!/^[0-9a-fA-F]{64}$/.test(expectedHex)) return false;
 
-  const expectedBuf = Buffer.from(expectedHex, "hex");
-  const receivedBuf = Buffer.from(receivedHex, "hex");
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  const receivedBuf = Buffer.from(receivedHex, 'hex');
 
   if (expectedBuf.length !== receivedBuf.length) return false;
   return timingSafeEqual(expectedBuf, receivedBuf);
@@ -23,21 +23,18 @@ export function verifyMetaSignature(
   signatureHeader: string | string[] | undefined,
   appSecret: string,
 ): boolean {
-  if (!Buffer.isBuffer(rawBody) || rawBody.length === 0 || !appSecret)
-    return false;
+  if (!Buffer.isBuffer(rawBody) || rawBody.length === 0 || !appSecret) return false;
 
-  const header = Array.isArray(signatureHeader)
-    ? signatureHeader[0]
-    : signatureHeader;
-  if (typeof header !== "string") return false;
+  const header = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
+  if (typeof header !== 'string') return false;
 
-  const prefix = "sha256=";
+  const prefix = 'sha256=';
   if (!header.startsWith(prefix)) return false;
 
   const receivedHex = header.slice(prefix.length).trim();
-  const expectedHex = createHmac("sha256", appSecret.trim())
+  const expectedHex = createHmac('sha256', appSecret.trim())
     .update(rawBody)
-    .digest("hex");
+    .digest('hex');
 
   return safeEqualHex(expectedHex, receivedHex);
 }
@@ -45,25 +42,26 @@ export function verifyMetaSignature(
 /**
  * Verifies Salla webhook signature.
  * Header: X-Salla-Signature (raw HMAC-SHA256 hex or sha256=<hex>)
+ * When X-Salla-Security-Strategy is present it must be "Signature"; other strategies are refused.
  */
 export function verifySallaSignature(
   rawBody: Buffer,
   signatureHeader: string | string[] | undefined,
   webhookSecret: string,
-  _strategyHeader?: string | string[] | undefined,
+  strategyHeader?: string | string[] | undefined,
 ): boolean {
-  if (!Buffer.isBuffer(rawBody) || rawBody.length === 0 || !webhookSecret)
-    return false;
+  if (!Buffer.isBuffer(rawBody) || rawBody.length === 0 || !webhookSecret) return false;
 
-  const header = Array.isArray(signatureHeader)
-    ? signatureHeader[0]
-    : signatureHeader;
-  if (typeof header !== "string") return false;
+  const strategy = Array.isArray(strategyHeader) ? strategyHeader[0] : strategyHeader;
+  if (strategy !== undefined && strategy.trim().toLowerCase() !== 'signature') return false;
 
-  const receivedHex = header.replace(/^sha256=/i, "").trim();
-  const expectedHex = createHmac("sha256", webhookSecret.trim())
+  const header = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
+  if (typeof header !== 'string') return false;
+
+  const receivedHex = header.replace(/^sha256=/i, '').trim();
+  const expectedHex = createHmac('sha256', webhookSecret.trim())
     .update(rawBody)
-    .digest("hex");
+    .digest('hex');
 
   return safeEqualHex(expectedHex, receivedHex);
 }

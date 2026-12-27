@@ -1,3 +1,4 @@
+import { FORBIDDEN_STATUS } from './core/actions.js';
 import 'dotenv/config';
 import { z } from 'zod';
 
@@ -23,9 +24,21 @@ const envSchema = z.object({
   SALLA_WEBHOOK_SECRET: z.string().min(1),
   SALLA_API_BASE: z.string().url().default('https://api.salla.dev/admin/v2'),
   SALLA_OAUTH_TOKEN_URL: z.string().url().default('https://accounts.salla.sa/oauth2/token'),
+  /** App ID from the Partner Portal. Without it, nobody can sign in to the dashboard. */
+  SALLA_APP_ID: z.string().trim().default(''),
+  SALLA_INTROSPECT_URL: z.string().url().default('https://api.salla.dev/exchange-authority/v1/introspect'),
   COD_CONFIRMED_TAG: z.string().default('COD-confirmed'),
   COD_CANCEL_REQUESTED_TAG: z.string().default('COD-cancel-requested'),
-  COD_CONFIRMED_STATUS_SLUG: z.string().default(''),
+  COD_CONFIRMED_STATUS_SLUG: z
+    .string()
+    .refine((slug) => !FORBIDDEN_STATUS.test(slug), 'must not cancel, refund or delete an order')
+    .default(''),
+  /** COD messages we start with one shopper in 24 hours: first message plus reminders. */
+  COD_MESSAGES_PER_SHOPPER_PER_DAY: z.coerce.number().int().min(1).max(100).default(3),
+  /** Minutes without an answer before the one reminder. */
+  COD_REMINDER_AFTER_MINUTES: z.coerce.number().int().min(1).max(720).default(120),
+  /** Minutes after the reminder before the order goes to the staff call list. */
+  COD_TIMEOUT_AFTER_MINUTES: z.coerce.number().int().min(1).max(1440).default(240),
 
   META_GRAPH_BASE: z.string().url().default('https://graph.facebook.com/v23.0'),
   META_APP_SECRET: z.string().min(1),
@@ -34,6 +47,12 @@ const envSchema = z.object({
   WA_ACCESS_TOKEN: z.string().min(1),
   WA_COD_TEMPLATE_NAME: z.string().default(''),
   WA_COD_TEMPLATE_LANG: z.string().default('ar'),
+
+  /** Global kill switch for R2 cart recovery. When `true`, no cart recovery message is sent. */
+  CART_RECOVERY_KILL_SWITCH: z
+    .string()
+    .default('false')
+    .transform((value) => value.trim().toLowerCase() === 'true'),
 });
 
 /** Validated application runtime configuration including the parsed WhatsApp allowlist. */

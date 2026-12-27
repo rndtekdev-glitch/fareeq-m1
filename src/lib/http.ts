@@ -6,6 +6,11 @@ export interface HttpOptions {
   fetchFn?: FetchFn;
   maxRetries?: number;
   timeoutMs?: number;
+  /**
+   * `false`: do not repeat a request after a 5xx answer, because it may already have worked.
+   * A 429 is still repeated: the server refused it. Default `true`.
+   */
+  retryServerErrors?: boolean;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -58,7 +63,8 @@ export async function requestJson<TResponse = unknown>(
       signal: AbortSignal.timeout(timeoutMs),
     });
 
-    if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
+    const canRetry = res.status === 429 || (res.status >= 500 && opts.retryServerErrors !== false);
+    if (canRetry && attempt < maxRetries) {
       const retryAfter = Number(res.headers.get('retry-after'));
       const waitMs =
         Number.isFinite(retryAfter) && retryAfter > 0

@@ -1,8 +1,7 @@
 import pg from 'pg';
-import { buildApp } from './app.js';
+import { buildApp, buildServices } from './app.js';
 import { loadConfig } from './config.js';
 import { PgRepo } from './db/pgRepo.js';
-import { FieldCrypto } from './lib/crypto.js';
 import { createLogger } from './logger.js';
 import { PgBossQueue } from './queue/queue.js';
 
@@ -14,12 +13,14 @@ async function startApiServer(): Promise<void> {
 
   try {
     queue = await PgBossQueue.start(cfg.DATABASE_URL, log);
+    const repo = new PgRepo(pool, log);
+    const services = buildServices(cfg, repo, log, queue);
     const app = await buildApp(
       cfg,
-      new PgRepo(pool, log),
+      repo,
       queue,
       log,
-      new FieldCrypto(cfg.FIELD_ENCRYPTION_KEY, cfg.PHONE_HASH_KEY),
+      services,
     );
 
     await app.listen({ port: cfg.PORT, host: '0.0.0.0' });

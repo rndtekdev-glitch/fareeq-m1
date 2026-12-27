@@ -1,200 +1,144 @@
-import { randomUUID } from 'node:crypto';
-import { createLogger, fieldNames, type Logger } from '../logger.js';
-import type { RiskLevel } from './manifest.js';
-import type { Locale, ToolDefinition } from './registry.js';
+import type { ApprovedAction, Repo } from '../db/types.js';
+import type { FieldCrypto } from '../lib/crypto.js';
+import { HttpError } from '../lib/http.js';
+import type { Logger } from '../logger.js';
+import type { Queue } from '../queue/queue.js';
+import type { SallaClient } from '../salla/client.js';
+import { RecipientNotAllowedError, type WhatsAppClient } from '../whatsapp/client.js';
+import { ActionNotRunError, type AgentActions } from './actions.js';
+import type { ToolRegistry } from './registry.js';
 
-const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
-
-/** Lifecycle states for a queued merchant approval request. */
-export type ApprovalStatus =
-  | 'pending'
-  | 'approved'
-  | 'rejected'
-  | 'expired'
-  | 'executing'
-  | 'executed'
-  | 'failed';
-
-/** Bilingual summary displayed to the merchant when deciding an approval request. */
-export interface ApprovalSummary {
-  ar: string;
-  en: string;
-}
+/** An approval is for now. After this time the world may have changed, so staff decide again. */
+const MAX_WAIT_MS = 60 * 60 * 1000;
 
 /**
- * Persisted approval request representing a gated tool call awaiting merchant confirmation.
+ * Runs approved actions in the worker, at most once each.
  *
- * @typeParam TInput - Validated tool input shape.
+ * The request is marked `executing` before anything happens, and only one job can do that. If the
+ * app stops in the middle, the action is never repeated: it goes to the staff list as `unclear`.
  */
-export interface ApprovalItem<TInput = unknown> {
-  /** UUID identifying the approval request. */
-  id: string;
-  storeId: bigint;
-  agentId: string;
-  toolName: string;
-  /** Exact validated payload to execute once merchant approval is granted. */
-  inputData: TInput;
-  summary: ApprovalSummary;
-  risk: RiskLevel;
-  status: ApprovalStatus;
-  requestedAt: Date;
-  /** Expiration deadline (24h default; 6h for COD-specific flows when persisted). */
-  expiresAt: Date;
-  decidedBy?: string;
-  decidedAt?: Date;
-  /** Idempotency token formatted as `approval:<uuid>`. */
-  idempotencyKey: string;
-}
+export class ApprovedActions {
+  constructor(
+    private readonly d: {
+      repo: Repo;
+      crypto: FieldCrypto;
+      queue: Queue;
+      actions: AgentActions;
+      registry: ToolRegistry;
+      /** Both clients must be built with `retryServerErrors: false`. */
+      salla: SallaClient;
+      wa: WhatsAppClient;
+      log: Logger;
+    },
+  ) {}
 
-/**
- * Contract for enqueueing, resolving, and expiring merchant approval requests.
- */
-export interface ApprovalQueue {
-  /**
-   * Creates a new pending approval request and triggers merchant notification channels.
-   *
-   * @param storeId - Store identifier owning the action.
-   * @param agentId - Agent requesting execution.
-   * @param tool - Gated tool definition.
-   * @param input - Validated input parameters for the tool.
-   * @param locale - Preferred notification locale (`ar` or `en`).
-   * @returns The newly created {@link ApprovalItem}.
-   */
-  createApproval<TInput, TOutput>(
-    storeId: bigint,
-    agentId: string,
-    tool: ToolDefinition<TInput, TOutput>,
-    input: TInput,
-    locale: Locale,
-  ): Promise<ApprovalItem<TInput>>;
-
-  /**
-   * Processes a merchant's approve/reject decision from the embedded dashboard or WhatsApp.
-   *
-   * @param approvalId - Target approval UUID.
-   * @param decision - Merchant's decision (`approved` or `rejected`).
-   * @param decidedBy - Identifier of the approving merchant/user.
-   * @param channel - Channel through which the decision arrived (e.g. `whatsapp`, `dashboard`).
-   */
-  handleDecision(
-    approvalId: string,
-    decision: 'approved' | 'rejected',
-    decidedBy: string,
-    channel: string,
-  ): Promise<void>;
-
-  /**
-   * Marks overdue pending approvals as `expired`. Intended for scheduled background workers.
-   */
-  expireStaleApprovals(): Promise<void>;
-}
-
-/**
- * In-memory/core implementation of {@link ApprovalQueue} providing structured
- * approval creation and lifecycle hooks prior to DB-backed persistence.
- */
-export class CoreApprovalQueue implements ApprovalQueue {
-  private readonly log: Logger;
-
-  /**
-   * @param log - Optional Pino logger instance for safe diagnostic logging.
-   */
-  constructor(log: Logger = createLogger()) {
-    this.log = log;
+  /** Called after "approve". Never throws: `requeue` finds the request if this fails. */
+  async start(storeId: number, actionRequestId: string): Promise<void> {
+    try {
+      await this.d.queue.send('action.run', { storeId, actionRequestId });
+    } catch (err: unknown) {
+      this.d.log.error(
+        { storeId, actionRequestId, errorName: errorName(err) },
+        'approved action not queued yet; the next sweep tries again',
+      );
+    }
   }
 
-  /** @inheritdoc */
-  async createApproval<TInput, TOutput>(
-    storeId: bigint,
-    agentId: string,
-    tool: ToolDefinition<TInput, TOutput>,
-    input: TInput,
-    _locale: Locale,
-  ): Promise<ApprovalItem<TInput>> {
+  /** Every minute: queues approved requests that no job has picked up. Doing it twice is safe. */
+  async requeue(): Promise<void> {
     try {
-      const id = randomUUID();
-      const item: ApprovalItem<TInput> = {
-        id,
+      for (const { storeId, id } of await this.d.repo.listWaitingApprovedActions()) {
+        await this.start(storeId, id);
+      }
+    } catch (err: unknown) {
+      this.d.log.error({ errorName: errorName(err) }, 'could not look for waiting approved actions');
+    }
+  }
+
+  async run(storeId: number, actionRequestId: string): Promise<void> {
+    const request = await this.d.repo.claimApprovedAction(storeId, actionRequestId);
+    if (!request) return; // Already started by another job.
+
+    let status: 'executed' | 'not_done' | 'unclear' = 'executed';
+    try {
+      await this.execute(storeId, actionRequestId, request);
+    } catch (err: unknown) {
+      status = surelyNotDone(err) ? 'not_done' : 'unclear';
+      this.d.log.warn(
+        {
+          storeId,
+          actionRequestId,
+          tool: request.tool,
+          status,
+          errorName: errorName(err),
+          reason: err instanceof ActionNotRunError ? err.reason : undefined,
+        },
+        'approved action did not finish; it is on the staff list',
+      );
+    }
+    // If this fails, the request stays `executing` and reaches the staff list after 10 minutes.
+    await this.d.repo.finishApprovedAction(actionRequestId, status);
+  }
+
+  private async execute(storeId: number, id: string, request: ApprovedAction): Promise<void> {
+    const tool = this.d.registry.get(request.tool);
+    const input = readInput(this.d.crypto, request.inputEnc);
+    const parsed = tool?.inputSchema.safeParse(input);
+    const tooLate = Date.now() - request.approvedAt.getTime() > MAX_WAIT_MS;
+    if (!tool || !parsed?.success || tooLate) {
+      const reason = !tool ? 'tool_not_allowed' : !parsed?.success ? 'invalid_input' : 'too_late';
+      await this.d.repo.audit({
         storeId,
-        agentId,
-        toolName: tool.name,
-        inputData: input,
-        summary: {
-          ar: tool.summarise(input, 'ar'),
-          en: tool.summarise(input, 'en'),
-        },
-        risk: tool.risk,
-        status: 'pending',
-        requestedAt: new Date(),
-        expiresAt: new Date(Date.now() + DEFAULT_APPROVAL_TTL_MS),
-        idempotencyKey: `approval:${id}`,
-      };
-
-      this.log.info(
-        {
-          approvalId: id,
-          storeId: storeId.toString(),
-          agentId,
-          toolName: tool.name,
-          risk: tool.risk,
-          inputFields: fieldNames(input, 2),
-        },
-        'approval request created',
-      );
-
-      return item;
-    } catch (err: unknown) {
-      this.log.error(
-        {
-          storeId: storeId.toString(),
-          agentId,
-          toolName: tool.name,
-          errorName: err instanceof Error ? err.name : 'UnknownError',
-        },
-        'failed to create approval request',
-      );
-      throw err;
+        actor: `agent:${request.agentId}`,
+        action: 'approval.run',
+        target: `action_request:${id}`,
+        result: reason,
+      });
+      throw new ActionNotRunError(reason);
     }
-  }
 
-  /** @inheritdoc */
-  async handleDecision(
-    approvalId: string,
-    decision: 'approved' | 'rejected',
-    _decidedBy: string,
-    channel: string,
-  ): Promise<void> {
-    try {
-      // Spec Section 6: Execute after approval must re-run policy checks, re-read the target,
-      // and invoke the tool via the DB-backed runner and ToolRegistry.
-      this.log.info(
-        { approvalId, decision, channel },
-        'approval decision received',
-      );
-    } catch (err: unknown) {
-      this.log.error(
-        {
-          approvalId,
-          decision,
-          channel,
-          errorName: err instanceof Error ? err.name : 'UnknownError',
-        },
-        'failed to handle approval decision',
-      );
-      throw err;
-    }
+    const to = tool.category === 'whatsapp' ? (parsed.data as { to?: unknown }).to : null;
+    await this.d.actions.run(
+      {
+        storeId,
+        agentId: request.agentId,
+        target: `action_request:${id}`,
+        shopperHash: typeof to === 'string' ? this.d.crypto.hashPhone(to) : undefined,
+        approvedRequestId: id,
+      },
+      tool,
+      parsed.data,
+      () =>
+        tool.execute(
+          {
+            storeId: BigInt(storeId),
+            idempotencyKey: `approval:${id}`,
+            audit: (action) =>
+              this.d.repo.audit({ storeId, actor: `agent:${request.agentId}`, action, target: `action_request:${id}`, result: 'ok' }),
+            sallaClient: this.d.salla.forStore(storeId),
+            whatsappClient: this.d.wa.forTools(),
+            logger: this.d.log,
+          },
+          parsed.data,
+        ),
+    );
   }
+}
 
-  /** @inheritdoc */
-  async expireStaleApprovals(): Promise<void> {
-    try {
-      this.log.debug('checked for stale approval requests');
-    } catch (err: unknown) {
-      this.log.error(
-        { errorName: err instanceof Error ? err.name : 'UnknownError' },
-        'failed to expire stale approvals',
-      );
-      throw err;
-    }
+/** Only `true` when we refused before sending, or the other side clearly said no. */
+function surelyNotDone(err: unknown): boolean {
+  if (err instanceof ActionNotRunError || err instanceof RecipientNotAllowedError) return true;
+  return err instanceof HttpError && err.status >= 400 && err.status < 500 && err.status !== 408;
+}
+
+function readInput(crypto: FieldCrypto, inputEnc: string): unknown {
+  try {
+    return JSON.parse(crypto.decrypt(inputEnc));
+  } catch {
+    return undefined;
   }
+}
+
+function errorName(err: unknown): string {
+  return err instanceof Error ? err.name : 'UnknownError';
 }

@@ -1,0 +1,66 @@
+# The full product on one computer: Postgres, API, worker, and a fake Salla / WhatsApp / Groq.
+# It has its own project name, ports and data, so it never touches docker-compose.yml.
+#   docker compose -f docker-compose.local.yml up -d --build
+#   docker compose -f docker-compose.local.yml exec api node dist/db/migrate.js
+name: fareeq-local
+
+x-app: &app
+  build: .
+  image: fareeq-local-app
+  env_file: .env
+  environment: &app-env
+    PORT: "3000"
+    DATABASE_URL: postgres://fareeq:fareeq_local_only@db:5432/fareeq
+    SALLA_API_BASE: http://fakes:4000/salla
+    SALLA_OAUTH_TOKEN_URL: http://fakes:4000/oauth/token
+    SALLA_INTROSPECT_URL: http://fakes:4000/introspect
+    META_GRAPH_BASE: http://fakes:4000/meta
+    GROQ_BASE_URL: http://fakes:4000/groq
+  # The real services cannot be reached from here, even if a setting is wrong.
+  extra_hosts:
+    - "api.salla.dev:127.0.0.1"
+    - "accounts.salla.sa:127.0.0.1"
+    - "graph.facebook.com:127.0.0.1"
+    - "api.groq.com:127.0.0.1"
+  depends_on:
+    db: { condition: service_healthy }
+    fakes: { condition: service_healthy }
+
+services:
+  db: &postgres
+    image: postgres:16
+    environment:
+      POSTGRES_USER: fareeq
+      POSTGRES_PASSWORD: fareeq_local_only
+      POSTGRES_DB: fareeq
+    ports: ["127.0.0.1:55442:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U fareeq"]
+      interval: 2s
+      retries: 30
+  db_test:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: fareeq
+      POSTGRES_PASSWORD: fareeq_local_only
+      POSTGRES_DB: fareeq_test
+    ports: ["127.0.0.1:55443:5432"]
+  fakes:
+    image: node:22-slim
+    command: ["node", "/fakes.mjs"]
+    volumes: ["./scripts/local-fakes.mjs:/fakes.mjs:ro"]
+    ports: ["127.0.0.1:4100:4000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/_calls').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 2s
+      retries: 30
+  api:
+    <<: *app
+    ports: ["127.0.0.1:3100:3000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 3s
+      retries: 40
+  worker:
+    <<: *app
+    command: ["npm", "run", "start:worker"]

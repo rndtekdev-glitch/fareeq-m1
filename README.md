@@ -34,19 +34,22 @@ Working and tested today:
 
 Capability	What it does
 WhatsApp COD confirmation	A cash-on-delivery order on Salla triggers a WhatsApp message with Confirm and Cancel buttons. The customer's answer is synced back to the Salla order as a tag.
+Post-delivery thank-you	An enabled agent sends a thank-you when the order status becomes delivered (not completed). It adds a review request only when the store has saved a valid HTTPS review link; repeated delivery events for the same order do not send again.
 Voice AI (Arabic / English)	A customer's WhatsApp voice note is transcribed with Groq. Fareeq AI replies in Arabic or English.
-Human handoff	The AI detects when a customer needs a person and saves a handoff request in the database.
+Human handoff	When enabled, a WhatsApp text request or voice-note handoff intent creates an encrypted conversation and handoff in PostgreSQL, queues an optional staff WhatsApp notification, and appears in the maintained `/inbox` page. Staff can claim, reply, and explicitly resolve; automation stays paused until resolution.
 
 Anything not listed above is not part of the tested product.
+
+The post-delivery review link is optional and stored in that store's `store_agents.settings`. The dashboard manages it through `GET` and `PUT /app-api/v1/agents/l1-thank-you/settings`; sending a blank value clears the link.
 
 Current status
 Area	Status
 Salla Communication App	Submitted for Salla review. Salla has requested a technical demo meeting.
 Previous Salla app (General App, Custom Mode OAuth)	Kept as a backup and rollback. Not deleted.
 Meta WhatsApp	New Meta app created, WABA subscribed, webhooks working. Sandbox mode.
-Core flows	COD confirmation, Voice AI and human handoff tested and demo-ready.
+Core flows	COD confirmation and post-delivery thank-you are implemented; voice-note handling remains limited, and human handoff is implemented for the demo store with a demo claimant identity.
 Backend	Deployed on Railway with PostgreSQL.
-Dashboard	Next.js UI is live, but live data binding is not working yet (see Known limitations).
+Dashboard	The static Next.js export is served by the API. COD, post-delivery, and handoff switches persist through the API. The separate maintained handoff inbox is served at `/inbox`; generated Next.js assets are unchanged.
 Landing page	Deployed on Vercel.
 Architecture
 Railway
@@ -94,7 +97,7 @@ Repository layout
 Part	Repository / service name
 API	fareeq-m1 (Railway service, Nixpacks builder)
 Worker	fareeq-worker (Railway service)
-Database migrations	001 to 003 run as of 10 December 2026. [CONFIRM] any later migrations.
+Database migrations	001 to 011 in the repo. Live database had 001 to 003 on 10 December 2026. [CONFIRM] before deploying.
 Dashboard	Next.js export in the Fastify public folder
 Landing page	Separate Vercel project
 text
@@ -107,6 +110,7 @@ Variable	Purpose	Where set
 SALLA_CLIENT_ID	Salla app client id	Railway
 SALLA_CLIENT_SECRET	Salla app client secret	Railway
 SALLA_WEBHOOK_SECRET	Verifies the signature of Salla webhooks	Railway
+SALLA_APP_ID	Needed for dashboard login (Partner Portal app ID)	Railway
 Database connection string	PostgreSQL access	Railway. [CONFIRM] variable name
 Meta / WhatsApp access token, phone number id, app secret, webhook verify token	WhatsApp Cloud API and Meta webhook checks	Railway. [CONFIRM] variable names
 Groq API key	Voice transcription	Railway. [CONFIRM] variable name
@@ -116,31 +120,12 @@ Never paste real values into this file, into chat or into screenshots.
 
 Running locally
 
-[CONFIRM] the commands below against package.json. Do not publish this section until they are checked.
+1. Install dependencies with `npm install`.
+2. Copy `.env.example` to `.env` and fill in the local development values. Never commit `.env`.
+3. Start Docker Desktop, then run `npm run dev`. This builds the API and maintained dashboard toggle module, starts local PostgreSQL, applies localhost migrations, and runs the API and worker. The dashboard is served at `http://localhost:3000`.
+4. Run `npm test` for the unit and end-to-end tests.
 
-bash
-
-# 1. Install dependencies
-
-npm install
-
-# 2. Create your local environment file (never commit it)
-
-cp .env.example .env
-
-# fill in the values
-
-# 3. Start PostgreSQL and run migrations
-
-# [CONFIRM: exact command]
-
-# 4. Start the API and the worker (two processes)
-
-# [CONFIRM: exact commands]
-
-# 5. Run the tests
-
-npm test
+`npm run build` compiles both server code and the maintained dashboard module into `dist/`. Run it before starting a compiled service directly; `npm run dev` runs it automatically.
 
 Webhooks need a public URL. For local work, use a tunnel (for example cloudflared) and set that URL in both the Salla Partner Portal and the Meta app. Quick tunnels change their URL on every restart, so update both places each time.
 
@@ -187,10 +172,13 @@ The worker retrieves the audio and sends it to Groq for transcription.
 The worker prepares a reply in the customer's language (Arabic or English) and sends it through the Meta Cloud API.
 The transcript and the reply are saved. [CONFIRM] whether the audio file itself is kept.
 Human handoff
-The customer's message, or the transcript of a voice note, reaches the worker.
-The AI detects that the customer needs a person.
-The worker saves a handoff request in PostgreSQL.
-[CONFIRM] where staff view these requests and whether the customer is notified.
+The worker stores inbound WhatsApp messages and customer/store identity encrypted in PostgreSQL. When the handoff agent is enabled, a handoff is persisted and its notification job is enqueued before the customer receives confirmation.
+Staff use `/inbox` to view the conversation, claim it, and reply over the existing WhatsApp Cloud API. While a handoff is pending or assigned, the bot does not send automated replies to that conversation. Staff must explicitly resolve it to return control to automation.
+Optional staff WhatsApp notifications are sent only to the store-configured number; the inbox remains the primary queue. The API serves the demo store only. Staff sign in through Salla, and each action records the Salla user ID.
+
+Human handoff APIs (all under `/app-api/v1`, using the dashboard session from `POST /session`):
+`GET /handoffs`, `GET /handoffs/:id`, `POST /handoffs/:id/claim`, `POST /handoffs/:id/replies`, `POST /handoffs/:id/resolve`, and `GET/PUT /agents/r5-human-handoff/settings`.
+Migration `006_human_handoff.sql` seeds `r5-human-handoff` and creates the conversation, handoff, and encrypted-message tables.
 
 Full diagrams are in the Technical Architecture & End-to-End Data Flow document.
 
@@ -210,7 +198,7 @@ No security or compliance certification is claimed.
 Known limitations
 Limitation	Detail	Resolution
 Meta Sandbox	WhatsApp messages reach verified test numbers only.	Complete Meta Business Verification and move to production.
-Dashboard live data	Approvals and Staff Call List show 0 although the database holds the data. The page is not yet fetching live data from GET /app-api/v1/dashboard. The backend saves data correctly (verified by logs and database queries).	Fix the frontend fetch.
+Dashboard live data	Works on build/v1. Approve only saves the decision; approved actions are not run yet.	PLAN.md item 13.
 
 Likely causes of the dashboard issue (to check, not yet confirmed):
 
@@ -226,7 +214,7 @@ Checkout fails on the demo store	Cash on delivery and shipping rates must be set
 No WhatsApp message arrives	Check the logs for a send error. Confirm the number is on the Meta test list and the Meta token has not expired.
 Webhooks stopped working after a restart	If using a tunnel, the URL changed. Update it in both Salla and Meta.
 Salla API calls start failing for a store	The stored token may be invalid or expired. Reinstall on the demo store to issue a new one.
-Dashboard shows 0	Known issue. See Known limitations.
+Dashboard shows 0	Deploy a version that includes build/v1. See Known limitations.
 Documentation index
 Document	Purpose
 Fareeq AI: One-Pager Product Overview	Executive summary for leadership and Salla
@@ -240,8 +228,7 @@ Meta / WhatsApp, QA	Ekremah
 Documentation and review	Maria, Sameen
 Decisions, company accounts	CEO (Sir Ali)
 
-## Webhook railway
-
+##  Webhook railway
 https://fareeq-m1-production-0b086471.up.railway.app/webhook/salla
 
 Support: support@rndtek.co.uk

@@ -1,7 +1,7 @@
 /**
  * Pure COD confirmation flow states (zero I/O).
  * M1 transitions `new -> awaiting -> confirmed | cancel_requested | skipped`.
- * M2 extends the lifecycle with `reminded` and `unconfirmed` (staff call list).
+ * Silent orders move to `reminded`, then `unconfirmed` (staff call list). See src/cod/sweep.ts.
  */
 export type CodState =
   | 'new'
@@ -22,11 +22,12 @@ export type CodEvent =
   | 'timeout';
 
 const TRANSITION_TABLE: Record<CodState, Partial<Record<CodEvent, CodState>>> = {
-  new: { template_sent: 'awaiting', send_failed_skip: 'skipped' },
+  new: { template_sent: 'awaiting', send_failed_skip: 'skipped', timeout: 'unconfirmed' },
   awaiting: {
     shopper_confirm: 'confirmed',
     shopper_cancel: 'cancel_requested',
     reminder_sent: 'reminded',
+    timeout: 'unconfirmed',
   },
   reminded: {
     shopper_confirm: 'confirmed',
