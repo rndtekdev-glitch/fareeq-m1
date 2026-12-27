@@ -15,3 +15,6 @@ cloudflared.exe
 *.pem
 *.key
 test-evidence/
+secret_hits.txt
+tracked.txt
+FILES_TO_PUSH.txt
