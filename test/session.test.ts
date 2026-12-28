@@ -33,6 +33,18 @@ function craftPasetoV4Cbor(payload: Record<string, unknown>, prefix: 'v4s.public
   return prefix + combined.toString('base64url');
 }
 
+/**
+ * Crafts a token with a JSON payload followed by `trailer` raw bytes — simulating
+ * Salla's real layout: JSON + 64-byte Ed25519 signature + unpredictable zero padding.
+ * Decodes only via the json-prefix-scan path, since neither json-full nor
+ * json-stripped64 can match when the trailer length isn't exactly 64.
+ */
+function craftPasetoV4JsonWithTrailer(payload: Record<string, unknown>, trailer: Buffer): string {
+  const payloadBytes = Buffer.from(JSON.stringify(payload), 'utf8');
+  const combined = Buffer.concat([payloadBytes, trailer]);
+  return 'v4s.public.' + combined.toString('base64url');
+}
+
 // Salla's oauth2/user/info returns `{data: {id: <user_id>, merchant: {id: <merchant_id>, ...}, ...}}`.
 // `over` is deep-merged into `data` so a single test can tweak merchant.id, add exp, etc.
 const acceptedData = (over: Record<string, unknown> = {}) => {
@@ -204,6 +216,46 @@ describe('Login (PASETO v4 demo path)', () => {
     const viaStoreId = await t.loginHeader(craftPasetoV4Cbor({ store_id: Number(DEMO), id: 22 }));
     expect(viaStoreId.statusCode).toBe(200);
     expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:22' });
+  });
+
+  it('decodes JSON payload followed by a 64-byte signature AND trailing zero padding (Salla real layout)', async () => {
+    // Trailer = 64 random "signature" bytes + 100 zero bytes. json-full fails (extra
+    // chars after JSON), json-stripped64 fails (padding is still there), only
+    // json-prefix-scan matches.
+    const t = await setup();
+    const trailer = Buffer.concat([randomBytes(64), Buffer.alloc(100, 0)]);
+    const token = craftPasetoV4JsonWithTrailer(
+      { data: { merchant: { id: Number(DEMO) }, id: 7 } },
+      trailer,
+    );
+    const res = await t.loginHeader(token);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toHaveProperty('session');
+    expect(t.ff.calls).toHaveLength(0);
+    expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:7', action: 'dashboard.login' });
+  });
+
+  it('decodes the specific Salla shape {"data":{"merchant":{"id":1588526893},"id":7}} + arbitrary binary trailer', async () => {
+    // Use a merchant id other than DEMO so we also exercise the "wrong store → 403"
+    // path for a prefix-scan payload. Trailer here is pure random bytes (not zero
+    // padded) to confirm the walker stops at the top-level `}` regardless of what
+    // follows.
+    const t = await setup();
+    const sallaMerchant = 1_588_526_893;
+    const token = craftPasetoV4JsonWithTrailer(
+      { data: { merchant: { id: sallaMerchant }, id: 7 } },
+      randomBytes(200),
+    );
+    const notInstalled = await t.loginHeader(token);
+    expect(notInstalled.statusCode).toBe(403);
+    expect(notInstalled.json()).toMatchObject({ error: 'Install the app on your Salla store first' });
+
+    // When that merchant IS installed, the same token should issue a session.
+    await t.repo.upsertStore(String(sallaMerchant));
+    const okRes = await t.loginHeader(token);
+    expect(okRes.statusCode).toBe(200);
+    expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:7', action: 'dashboard.login' });
+    expect(t.ff.calls).toHaveLength(0);
   });
 
   it('returns 403 "Install the app" when the merchant_id in the payload is for a store that has not installed the app', async () => {

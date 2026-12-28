@@ -171,10 +171,51 @@ interface DecodedPaseto {
   payload: Record<string, unknown>;
   keys: string[];
   /** Which attempt produced the payload — for the Railway debug log. */
-  coder: 'json-full' | 'json-stripped64' | 'cbor-full' | 'cbor-stripped64';
+  coder: 'json-full' | 'json-stripped64' | 'json-prefix-scan' | 'cbor-full' | 'cbor-stripped64';
   bytesLen: number;
   hexHead: string;
   hexTail: string;
+}
+
+/**
+ * If `text` starts with `{`, returns the substring up to and including the matching
+ * closing `}` (depth-tracked, string-literal and escape aware). Returns `null` otherwise.
+ * Used to pull a well-formed JSON object off the front of a buffer that has arbitrary
+ * trailing binary — which is what Salla's PASETO payload layout appears to be.
+ */
+function findJsonObjectPrefix(text: string): string | null {
+  if (text.length === 0 || text.charCodeAt(0) !== 0x7b /* { */) return null;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escape = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) return text.slice(0, i + 1);
+    }
+  }
+  return null;
 }
 
 interface DecodeFailure {
@@ -234,6 +275,21 @@ function decodePasetoV4Public(token: string): DecodedPaseto | DecodeFailure {
   if (stripped) {
     attempts.push({ coder: 'json-stripped64', run: () => JSON.parse(stripped.toString('utf8')) });
   }
+  // Salla's observed shape is JSON followed by a 64-byte Ed25519 signature AND an
+  // unpredictable amount of trailing zero padding, so neither json-full nor
+  // json-stripped64 matches in production. Walk the UTF-8 string, respecting string
+  // literals and backslash escapes, until the top-level `{` is matched, and parse
+  // just that prefix. Node's utf8 decoder replaces invalid bytes with U+FFFD, so
+  // binary in the trailer doesn't throw here.
+  attempts.push({
+    coder: 'json-prefix-scan',
+    run: () => {
+      const text = bytes.toString('utf8');
+      const prefix = findJsonObjectPrefix(text);
+      if (prefix === null) throw new Error('no json object prefix');
+      return JSON.parse(prefix);
+    },
+  });
   attempts.push({ coder: 'cbor-full', run: () => cborDecode(bytes) });
   if (stripped) {
     attempts.push({ coder: 'cbor-stripped64', run: () => cborDecode(stripped) });
