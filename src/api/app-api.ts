@@ -57,6 +57,23 @@ const handoffSettingsBodySchema = z.object({
   staffPhone: z.union([z.string().trim().max(40), z.literal(''), z.null()]),
 });
 
+const uuidParamSchema = z.object({ id: z.uuid() });
+
+const staffCreateBodySchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  waNumber: z.string().trim().min(1).max(40),
+  role: z.string().trim().min(1).max(40).optional(),
+});
+
+const staffUpdateBodySchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  waNumber: z.string().trim().min(1).max(40).optional(),
+  role: z.string().trim().min(1).max(40).optional(),
+}).refine(
+  (value) => value.name !== undefined || value.waNumber !== undefined || value.role !== undefined,
+  { message: 'At least one field must be supplied' },
+);
+
 function formatHandoffSummary(crypto: FieldCrypto, handoff: HandoffSummaryRow, actor: string) {
   return {
     id: handoff.id,
@@ -472,6 +489,124 @@ export async function appApiRoutes(
       return { success: true, staffPhone };
     } catch (err: unknown) {
       return handleRouteError(err, reply, log, `PUT /agents/${HUMAN_HANDOFF_AGENT_ID}/settings`, request.storeId);
+    }
+  });
+
+  const staffRoute = `/agents/${HUMAN_HANDOFF_AGENT_ID}/staff`;
+
+  fastify.get(staffRoute, async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const staff = await repo.listHandoffStaff(request.storeId);
+      return {
+        staff: staff.map((row) => ({
+          id: row.id,
+          name: crypto.decrypt(row.nameEnc),
+          waNumber: crypto.decrypt(row.waNumberEnc),
+          role: row.role,
+          isActive: row.isActive,
+          createdAt: row.createdAt.toISOString(),
+          updatedAt: row.updatedAt.toISOString(),
+        })),
+      };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, `GET ${staffRoute}`, request.storeId);
+    }
+  });
+
+  fastify.post(staffRoute, async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const body = staffCreateBodySchema.parse(request.body);
+      const normalized = normalizePhone(body.waNumber);
+      if (!normalized) return reply.status(400).send({ error: 'Invalid staff WhatsApp number' });
+      const row = await repo.createHandoffStaff({
+        storeId: request.storeId,
+        nameEnc: crypto.encrypt(body.name),
+        waNumberEnc: crypto.encrypt(normalized),
+        waNumberHash: crypto.hashPhone(normalized),
+        role: body.role,
+      });
+      await repo.audit({
+        storeId: request.storeId,
+        actor: request.actor,
+        action: 'handoff.staff.create',
+        target: row.id,
+        result: 'created',
+      });
+      return {
+        success: true,
+        staff: {
+          id: row.id,
+          name: body.name,
+          waNumber: normalized,
+          role: row.role,
+          isActive: row.isActive,
+          createdAt: row.createdAt.toISOString(),
+          updatedAt: row.updatedAt.toISOString(),
+        },
+      };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, `POST ${staffRoute}`, request.storeId);
+    }
+  });
+
+  fastify.patch(`${staffRoute}/:id`, async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { id } = uuidParamSchema.parse(request.params);
+      const body = staffUpdateBodySchema.parse(request.body);
+      let normalized: string | null = null;
+      if (body.waNumber !== undefined) {
+        normalized = normalizePhone(body.waNumber);
+        if (!normalized) return reply.status(400).send({ error: 'Invalid staff WhatsApp number' });
+      }
+      const row = await repo.updateHandoffStaff(request.storeId, id, {
+        nameEnc: body.name !== undefined ? crypto.encrypt(body.name) : undefined,
+        waNumberEnc: normalized !== null ? crypto.encrypt(normalized) : undefined,
+        waNumberHash: normalized !== null ? crypto.hashPhone(normalized) : undefined,
+        role: body.role,
+      });
+      if (!row) return reply.status(404).send({ error: 'Staff member not found' });
+      await repo.audit({
+        storeId: request.storeId,
+        actor: request.actor,
+        action: 'handoff.staff.update',
+        target: row.id,
+        result: 'updated',
+      });
+      return {
+        success: true,
+        staff: {
+          id: row.id,
+          name: crypto.decrypt(row.nameEnc),
+          waNumber: crypto.decrypt(row.waNumberEnc),
+          role: row.role,
+          isActive: row.isActive,
+          createdAt: row.createdAt.toISOString(),
+          updatedAt: row.updatedAt.toISOString(),
+        },
+      };
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message.includes('already exists')) {
+        return reply.status(409).send({ error: err.message });
+      }
+      return handleRouteError(err, reply, log, `PATCH ${staffRoute}/:id`, request.storeId);
+    }
+  });
+
+  fastify.delete(`${staffRoute}/:id`, async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { id } = uuidParamSchema.parse(request.params);
+      const deactivated = await repo.deactivateHandoffStaff(request.storeId, id);
+      if (!deactivated) return reply.status(404).send({ error: 'Staff member not found or already inactive' });
+      await repo.audit({
+        storeId: request.storeId,
+        actor: request.actor,
+        action: 'handoff.staff.deactivate',
+        target: id,
+        result: 'deactivated',
+      });
+      return { success: true };
+    } catch (err: unknown) {
+      return handleRouteError(err, reply, log, `DELETE ${staffRoute}/:id`, request.storeId);
     }
   });
 

@@ -36,6 +36,34 @@ const statusMessage = document.querySelector<HTMLParagraphElement>('#status')!;
 const toggle = document.querySelector<HTMLButtonElement>('#agent-toggle')!;
 const agentState = document.querySelector<HTMLDivElement>('#agent-state')!;
 const staffPhoneInput = document.querySelector<HTMLInputElement>('#staff-phone')!;
+const staffList = document.querySelector<HTMLDivElement>('#staff-list')!;
+const staffError = document.querySelector<HTMLDivElement>('#staff-error')!;
+const staffCreateForm = document.querySelector<HTMLFormElement>('#staff-create-form')!;
+const staffRefreshButton = document.querySelector<HTMLButtonElement>('#staff-refresh')!;
+const staffNewName = document.querySelector<HTMLInputElement>('#staff-new-name')!;
+const staffNewNumber = document.querySelector<HTMLInputElement>('#staff-new-number')!;
+const staffNewRole = document.querySelector<HTMLInputElement>('#staff-new-role')!;
+
+interface StaffMember {
+  id: string;
+  name: string;
+  waNumber: string;
+  role: string;
+  isActive: boolean;
+}
+
+function readStaff(value: unknown): StaffMember {
+  if (!isRecord(value) || typeof value.id !== 'string') {
+    throw new Error('The server returned an invalid staff member.');
+  }
+  return {
+    id: value.id,
+    name: readString(value.name, 'name'),
+    waNumber: readString(value.waNumber, 'waNumber'),
+    role: readString(value.role, 'role'),
+    isActive: value.isActive !== false,
+  };
+}
 let currentHandoffs: Handoff[] = [];
 // The dashboard links to one conversation with ?handoff=<id>.
 let selectedHandoffId: number | null =
@@ -386,14 +414,115 @@ async function refresh(): Promise<void> {
   await loadHandoffs();
 }
 
+async function loadStaff(): Promise<void> {
+  staffError.textContent = '';
+  staffList.textContent = 'Loading staff…';
+  try {
+    const response = await request(`/agents/${AGENT_ID}/staff`);
+    if (!isRecord(response) || !Array.isArray(response.staff)) {
+      throw new Error('The server returned an invalid staff list.');
+    }
+    const staff = response.staff.map(readStaff);
+    renderStaff(staff);
+  } catch (error: unknown) {
+    staffList.textContent = 'Staff could not be loaded.';
+    staffError.textContent = error instanceof Error ? error.message : 'Staff could not be loaded.';
+  }
+}
+
+function renderStaff(staff: StaffMember[]): void {
+  staffList.replaceChildren();
+  if (staff.length === 0) {
+    staffList.textContent = 'No staff configured. Add one below to receive handoff alerts.';
+    return;
+  }
+  const table = document.createElement('table');
+  table.style.width = '100%';
+  table.style.borderCollapse = 'collapse';
+  const header = document.createElement('tr');
+  ['Name', 'WhatsApp number', 'Role', ''].forEach((text) => {
+    const th = document.createElement('th');
+    th.textContent = text;
+    th.style.textAlign = 'left';
+    th.style.borderBottom = '1px solid #dce1eb';
+    th.style.padding = '6px 4px';
+    header.append(th);
+  });
+  table.append(header);
+  for (const member of staff) {
+    const row = document.createElement('tr');
+    [member.name, member.waNumber, member.role].forEach((text) => {
+      const td = document.createElement('td');
+      td.textContent = text;
+      td.style.padding = '6px 4px';
+      td.style.borderBottom = '1px solid #f0f2f6';
+      row.append(td);
+    });
+    const actions = document.createElement('td');
+    actions.style.padding = '6px 4px';
+    actions.style.borderBottom = '1px solid #f0f2f6';
+    const deactivate = document.createElement('button');
+    deactivate.type = 'button';
+    deactivate.textContent = 'Deactivate';
+    deactivate.addEventListener('click', () => {
+      deactivate.disabled = true;
+      void deactivateStaff(member.id).catch((error: unknown) => {
+        announce(error instanceof Error ? error.message : 'Could not deactivate the staff member.');
+      }).finally(() => {
+        deactivate.disabled = false;
+      });
+    });
+    actions.append(deactivate);
+    row.append(actions);
+    table.append(row);
+  }
+  staffList.append(table);
+}
+
+async function createStaff(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const button = document.querySelector<HTMLButtonElement>('#staff-add')!;
+  button.disabled = true;
+  try {
+    const name = staffNewName.value.trim();
+    const waNumber = staffNewNumber.value.trim();
+    const role = staffNewRole.value.trim();
+    if (!name || !waNumber) throw new Error('Name and WhatsApp number are required.');
+    const result = await request(`/agents/${AGENT_ID}/staff`, {
+      method: 'POST',
+      body: JSON.stringify({ name, waNumber, ...(role ? { role } : {}) }),
+    });
+    if (!isRecord(result) || result.success !== true) {
+      throw new Error('The staff member could not be added.');
+    }
+    staffNewName.value = '';
+    staffNewNumber.value = '';
+    staffNewRole.value = '';
+    announce('Staff member added.');
+    await loadStaff();
+  } catch (error: unknown) {
+    announce(error instanceof Error ? error.message : 'Could not add the staff member.');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function deactivateStaff(id: string): Promise<void> {
+  await request(`/agents/${AGENT_ID}/staff/${id}`, { method: 'DELETE' });
+  announce('Staff member deactivated.');
+  await loadStaff();
+}
+
 toggle.addEventListener('click', () => void toggleAgent());
 document.querySelector<HTMLFormElement>('#staff-phone-form')!.addEventListener('submit', (event) => {
   void saveStaffPhone(event);
 });
+staffCreateForm.addEventListener('submit', (event) => void createStaff(event));
+staffRefreshButton.addEventListener('click', () => void loadStaff());
 replyForm.addEventListener('submit', (event) => void sendReply(event));
 replyText.addEventListener('input', () => {
   pendingReplyId = null; // Edited text is a different message.
 });
 document.querySelector<HTMLButtonElement>('#refresh')!.addEventListener('click', () => void refresh());
 
-void Promise.all([loadAgentSettings(), loadHandoffs()]);
+void Promise.all([loadAgentSettings(), loadHandoffs(), loadStaff()]);

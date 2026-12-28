@@ -8,6 +8,8 @@ import { buildManifests } from './agents/manifests.js';
 import { CartRecoveryService } from './cart/recovery.js';
 import { CodService } from './cod/service.js';
 import { sweepCodFlows } from './cod/sweep.js';
+import { GroqChat } from './llm/groq-chat.js';
+import { VoiceReply } from './voice/reply.js';
 import type { Config } from './config.js';
 import { AgentActions } from './core/actions.js';
 import { ApprovedActions } from './core/approvals.js';
@@ -33,6 +35,7 @@ export interface AppServices {
   approved: ApprovedActions;
   cod: CodService;
   cartRecovery: CartRecoveryService;
+  voiceReply: VoiceReply;
   handler: JobHandler;
 }
 
@@ -103,11 +106,26 @@ export function buildServices(
     log,
     killSwitch: cfg.CART_RECOVERY_KILL_SWITCH,
   });
+  const groqApiKey = process.env.GROQ_API_KEY;
+  const chat = groqApiKey
+    ? new GroqChat({
+        repo,
+        log,
+        apiBase: cfg.GROQ_CHAT_API_BASE,
+        apiKey: groqApiKey,
+        fastModel: cfg.GROQ_CHAT_MODEL_FAST,
+        model: cfg.GROQ_CHAT_MODEL,
+        dailyTokenBudget: cfg.VOICE_DAILY_TOKEN_BUDGET,
+        http,
+      })
+    : null;
+  const voiceReply = new VoiceReply({ repo, crypto, chat, log });
   const handler = createJobHandler({
     repo,
     crypto,
     cod,
     cartRecovery,
+    voiceReply,
     sweep: async () => {
       const now = new Date();
       await approved.requeue();
@@ -133,7 +151,7 @@ export function buildServices(
     demoStoreId: cfg.DEMO_STORE_ID,
   });
 
-  return { crypto, tokens, salla, wa, actions, approved, cod, cartRecovery, handler };
+  return { crypto, tokens, salla, wa, actions, approved, cod, cartRecovery, voiceReply, handler };
 }
 
 /** Must load before the dashboard bundle, which calls the API as soon as it starts. */

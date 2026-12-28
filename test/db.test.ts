@@ -33,6 +33,9 @@ describe.skipIf(!url)('Postgres integration', () => {
       '009_cod_open_flows_index.sql',
       '010_agent_action_audit.sql',
       '011_run_approved_actions.sql',
+      '012_cart_recovery.sql',
+      '013_voice_llm_usage.sql',
+      '014_handoff_staff.sql',
     ]);
     expect(await migrate(pool)).toEqual([]); // second run applies nothing
   });

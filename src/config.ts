@@ -53,6 +53,14 @@ const envSchema = z.object({
     .string()
     .default('false')
     .transform((value) => value.trim().toLowerCase() === 'true'),
+
+  /** Groq chat model used for voice replies. The fast model is tried first. */
+  GROQ_CHAT_MODEL: z.string().default('llama-3.3-70b-versatile'),
+  GROQ_CHAT_MODEL_FAST: z.string().default('llama-3.1-8b-instant'),
+  /** Daily cap (tokens in + out) per store on the voice reply LLM. Fallback template is used when exceeded. */
+  VOICE_DAILY_TOKEN_BUDGET: z.coerce.number().int().min(0).default(20000),
+  /** Groq chat completions base URL. Override for tests. */
+  GROQ_CHAT_API_BASE: z.string().url().default('https://api.groq.com/openai/v1'),
 });
 
 /** Validated application runtime configuration including the parsed WhatsApp allowlist. */

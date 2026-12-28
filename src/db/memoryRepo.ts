@@ -20,9 +20,12 @@ import type {
   ConversationRow,
   HandoffDetailRow,
   HandoffNotificationStatus,
+  HandoffStaffPatch,
+  HandoffStaffRow,
   HandoffSummaryRow,
   NewConversationMessage,
   NewHandoff,
+  NewHandoffStaff,
   NewActionRequest,
   NewCodFlow,
   NewWebhookEvent,
@@ -121,6 +124,7 @@ export class MemoryRepo implements Repo {
   readonly conversationMessages = new Map<number, ConversationMessageRow>();
   readonly handoffs = new Map<number, HandoffSummaryRow>();
   readonly handoffStaffPhones = new Map<number, string>();
+  readonly handoffStaff = new Map<string, HandoffStaffRow>();
   readonly approvals = new Map<string, MemoryApprovalRecord>();
 
   private storeSeq = 1;
@@ -655,6 +659,78 @@ export class MemoryRepo implements Repo {
   }
 
   /** @inheritdoc */
+  async listHandoffStaff(storeId: number): Promise<HandoffStaffRow[]> {
+    return Array.from(this.handoffStaff.values())
+      .filter((item) => item.storeId === storeId && item.isActive)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id))
+      .map((item) => ({ ...item }));
+  }
+
+  /** @inheritdoc */
+  async createHandoffStaff(input: NewHandoffStaff): Promise<HandoffStaffRow> {
+    const existing = Array.from(this.handoffStaff.values()).find(
+      (item) => item.storeId === input.storeId && item.waNumberHash === input.waNumberHash,
+    );
+    const now = new Date();
+    if (existing) {
+      existing.nameEnc = input.nameEnc;
+      existing.waNumberEnc = input.waNumberEnc;
+      existing.role = input.role ?? existing.role;
+      existing.isActive = true;
+      existing.updatedAt = now;
+      return { ...existing };
+    }
+    const row: HandoffStaffRow = {
+      id: randomUUID(),
+      storeId: input.storeId,
+      nameEnc: input.nameEnc,
+      waNumberEnc: input.waNumberEnc,
+      waNumberHash: input.waNumberHash,
+      role: input.role ?? 'agent',
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.handoffStaff.set(row.id, row);
+    return { ...row };
+  }
+
+  /** @inheritdoc */
+  async updateHandoffStaff(
+    storeId: number,
+    id: string,
+    patch: HandoffStaffPatch,
+  ): Promise<HandoffStaffRow | null> {
+    const row = this.handoffStaff.get(id);
+    if (!row || row.storeId !== storeId) return null;
+    if (patch.waNumberHash !== undefined && patch.waNumberHash !== row.waNumberHash) {
+      // Reject a number already owned by another active staff of the same store.
+      const clash = Array.from(this.handoffStaff.values()).some(
+        (item) =>
+          item.storeId === storeId &&
+          item.id !== id &&
+          item.waNumberHash === patch.waNumberHash,
+      );
+      if (clash) throw new Error('A staff member with this WhatsApp number already exists');
+    }
+    if (patch.nameEnc !== undefined) row.nameEnc = patch.nameEnc;
+    if (patch.waNumberEnc !== undefined) row.waNumberEnc = patch.waNumberEnc;
+    if (patch.waNumberHash !== undefined) row.waNumberHash = patch.waNumberHash;
+    if (patch.role !== undefined) row.role = patch.role;
+    row.updatedAt = new Date();
+    return { ...row };
+  }
+
+  /** @inheritdoc */
+  async deactivateHandoffStaff(storeId: number, id: string): Promise<boolean> {
+    const row = this.handoffStaff.get(id);
+    if (!row || row.storeId !== storeId || !row.isActive) return false;
+    row.isActive = false;
+    row.updatedAt = new Date();
+    return true;
+  }
+
+  /** @inheritdoc */
   async getPendingApprovals(storeId: number): Promise<PendingApproval[]> {
     return Array.from(this.approvals.values())
       .filter((item) => item.store_id === storeId && item.status === 'pending' && item.expiresAt > new Date())
@@ -799,6 +875,35 @@ export class MemoryRepo implements Repo {
           this.stores.get(flow.storeId)?.status === 'active',
       )
       .map((flow) => ({ ...flow }));
+  }
+
+  /** @inheritdoc */
+  async listConversationMessages(
+    storeId: number,
+    conversationId: number,
+    limit: number,
+  ): Promise<ConversationMessageRow[]> {
+    return Array.from(this.conversationMessages.values())
+      .filter((m) => m.storeId === storeId && m.conversationId === conversationId)
+      .sort((a, b) => a.id - b.id)
+      .slice(-limit);
+  }
+
+  readonly voiceLlmUsage = new Map<string, { tokensIn: number; tokensOut: number }>();
+
+  /** @inheritdoc */
+  async getVoiceTokensUsed(storeId: number, date: string): Promise<number> {
+    const row = this.voiceLlmUsage.get(`${storeId}:${date}`);
+    return row ? row.tokensIn + row.tokensOut : 0;
+  }
+
+  /** @inheritdoc */
+  async addVoiceTokensUsed(storeId: number, date: string, tokensIn: number, tokensOut: number): Promise<void> {
+    const key = `${storeId}:${date}`;
+    const row = this.voiceLlmUsage.get(key) ?? { tokensIn: 0, tokensOut: 0 };
+    row.tokensIn += tokensIn;
+    row.tokensOut += tokensOut;
+    this.voiceLlmUsage.set(key, row);
   }
 
   readonly cartRecoverySettings = new Map<number, CartRecoverySettings>();

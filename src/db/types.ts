@@ -242,6 +242,36 @@ export interface NewHandoff {
   reasonEnc: string;
 }
 
+/** One staff member on the handoff notification roster. */
+export interface HandoffStaffRow {
+  id: string;
+  storeId: number;
+  nameEnc: string;
+  waNumberEnc: string;
+  waNumberHash: string;
+  role: string;
+  isActive: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** Input for adding a staff member. Name and number are encrypted by the caller. */
+export interface NewHandoffStaff {
+  storeId: number;
+  nameEnc: string;
+  waNumberEnc: string;
+  waNumberHash: string;
+  role?: string;
+}
+
+/** Fields that `updateHandoffStaff` may change; undefined means unchanged. */
+export interface HandoffStaffPatch {
+  nameEnc?: string;
+  waNumberEnc?: string;
+  waNumberHash?: string;
+  role?: string;
+}
+
 /** Per-store cart recovery (R2) settings. Off by default. */
 export interface CartRecoverySettings {
   enabled: boolean;
@@ -386,7 +416,20 @@ export interface Repo {
   getHandoffStaffPhoneEnc(storeId: number): Promise<string | null>;
   /** Saves or clears the encrypted optional staff WhatsApp recipient for a store. */
   setHandoffStaffPhoneEnc(storeId: number, phoneEnc: string | null): Promise<void>;
-  
+
+  /** Lists the active handoff staff members for a store, in creation order. */
+  listHandoffStaff(storeId: number): Promise<HandoffStaffRow[]>;
+  /** Adds a staff member, or restores a deactivated one with the same wa number. */
+  createHandoffStaff(input: NewHandoffStaff): Promise<HandoffStaffRow>;
+  /** Edits a staff member. Fields may be undefined to leave them unchanged. */
+  updateHandoffStaff(
+    storeId: number,
+    id: string,
+    patch: HandoffStaffPatch,
+  ): Promise<HandoffStaffRow | null>;
+  /** Soft-deactivates a staff member; the row stays for audit. */
+  deactivateHandoffStaff(storeId: number, id: string): Promise<boolean>;
+
   /** Lists pending action requests awaiting merchant approval. */
   getPendingApprovals(storeId: number): Promise<PendingApproval[]>;
   
@@ -474,6 +517,14 @@ export interface Repo {
     granted: boolean,
     source?: string,
   ): Promise<void>;
+
+  /** Lists the most recent messages of a conversation, oldest-first (limit N). */
+  listConversationMessages(storeId: number, conversationId: number, limit: number): Promise<ConversationMessageRow[]>;
+
+  /** Total voice LLM tokens (in + out) used for a store on a given UTC date. */
+  getVoiceTokensUsed(storeId: number, date: string): Promise<number>;
+  /** Adds token usage to the daily counter. */
+  addVoiceTokensUsed(storeId: number, date: string, tokensIn: number, tokensOut: number): Promise<void>;
 
   /** Appends an entry to the immutable store audit log. */
   audit(entry: AuditEntry): Promise<void>;

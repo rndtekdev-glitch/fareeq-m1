@@ -56,11 +56,38 @@
       </div>
       <form id="staff-phone-form">
         <label for="staff-phone">
-          Optional staff WhatsApp number
+          Fallback staff WhatsApp number
           <input id="staff-phone" type="tel" autocomplete="tel" placeholder="+9665XXXXXXXX">
         </label>
         <button id="save-staff-phone" type="submit">Save notification number</button>
-        <span class="muted">Notifications use the existing WhatsApp channel. The inbox remains the primary handoff queue.</span>
+        <span class="muted">Used only when the staff list below is empty. Otherwise every active staff member receives the WhatsApp alert.</span>
+      </form>
+    </section>
+
+    <section class="panel" aria-labelledby="staff-title">
+      <div class="toolbar">
+        <h2 id="staff-title">Staff</h2>
+        <button id="staff-refresh" type="button">Refresh</button>
+      </div>
+      <p class="muted">Add the staff who should receive handoff alerts on WhatsApp. Deactivated staff stay in the audit log but stop receiving alerts.</p>
+      <div id="staff-error" role="alert"></div>
+      <div id="staff-list" aria-live="polite">Loading staff…</div>
+      <form id="staff-create-form" style="display:grid;gap:10px;margin-top:12px">
+        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:end">
+          <label>
+            Name
+            <input id="staff-new-name" type="text" required maxlength="120" placeholder="Operations lead">
+          </label>
+          <label>
+            WhatsApp number
+            <input id="staff-new-number" type="tel" required maxlength="40" placeholder="+9665XXXXXXXX">
+          </label>
+          <label>
+            Role
+            <input id="staff-new-role" type="text" maxlength="40" placeholder="agent">
+          </label>
+          <button id="staff-add" type="submit">Add staff</button>
+        </div>
       </form>
     </section>
 

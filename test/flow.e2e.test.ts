@@ -375,6 +375,209 @@ describe('M1 demo flow', () => {
     expect(inbox.body).toContain('/ui/handoff-inbox.js');
   });
 
+  it('manages staff via the dashboard CRUD endpoints', async () => {
+    const t = await setup();
+    await t.authorize();
+    const headers = staffHeaders();
+
+    const empty = await t.app.inject({
+      method: 'GET',
+      url: '/app-api/v1/agents/r5-human-handoff/staff',
+      headers,
+    });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json().staff).toEqual([]);
+
+    const created = await t.app.inject({
+      method: 'POST',
+      url: '/app-api/v1/agents/r5-human-handoff/staff',
+      headers,
+      payload: { name: 'Lina', waNumber: '+966500000010', role: 'lead' },
+    });
+    expect(created.statusCode).toBe(200);
+    expect(created.json()).toMatchObject({
+      success: true,
+      staff: { name: 'Lina', waNumber: '966500000010', role: 'lead', isActive: true },
+    });
+    const id = created.json().staff.id as string;
+
+    const listed = await t.app.inject({
+      method: 'GET',
+      url: '/app-api/v1/agents/r5-human-handoff/staff',
+      headers,
+    });
+    expect(listed.json().staff).toHaveLength(1);
+    expect(listed.json().staff[0]).toMatchObject({ id, name: 'Lina', waNumber: '966500000010' });
+
+    const patched = await t.app.inject({
+      method: 'PATCH',
+      url: `/app-api/v1/agents/r5-human-handoff/staff/${id}`,
+      headers,
+      payload: { name: 'Lina Q', waNumber: '+966500000011' },
+    });
+    expect(patched.statusCode).toBe(200);
+    expect(patched.json().staff).toMatchObject({ name: 'Lina Q', waNumber: '966500000011' });
+
+    const deleted = await t.app.inject({
+      method: 'DELETE',
+      url: `/app-api/v1/agents/r5-human-handoff/staff/${id}`,
+      headers,
+    });
+    expect(deleted.statusCode).toBe(200);
+    const afterDelete = await t.app.inject({
+      method: 'GET',
+      url: '/app-api/v1/agents/r5-human-handoff/staff',
+      headers,
+    });
+    expect(afterDelete.json().staff).toEqual([]);
+
+    expect(t.repo.audits.some((a) => a.action === 'handoff.staff.create')).toBe(true);
+    expect(t.repo.audits.some((a) => a.action === 'handoff.staff.update')).toBe(true);
+    expect(t.repo.audits.some((a) => a.action === 'handoff.staff.deactivate')).toBe(true);
+  });
+
+  it('notifies every active staff member when a handoff is created', async () => {
+    const extraPhone = '966500000020';
+    const extraPhone2 = '966500000021';
+    const t = await setup({ WA_TEST_RECIPIENT_ALLOWLIST: `${PHONE},${extraPhone},${extraPhone2}` });
+    await t.authorize();
+    const headers = staffHeaders();
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/r5-human-handoff',
+      headers,
+      payload: { enabled: true },
+    });
+
+    await t.app.inject({
+      method: 'POST',
+      url: '/app-api/v1/agents/r5-human-handoff/staff',
+      headers,
+      payload: { name: 'Alpha', waNumber: `+${extraPhone}` },
+    });
+    await t.app.inject({
+      method: 'POST',
+      url: '/app-api/v1/agents/r5-human-handoff/staff',
+      headers,
+      payload: { name: 'Beta', waNumber: `+${extraPhone2}` },
+    });
+
+    await t.postMeta({
+      entry: [{
+        changes: [{
+          value: {
+            messages: [{
+              id: 'wamid.handoff-many',
+              from: PHONE,
+              type: 'text',
+              text: { body: 'I need a human agent please' },
+            }],
+          },
+        }],
+      }],
+    });
+
+    const sends = t.ff.calls.filter((c) => c.url.includes('/messages'));
+    const destinations = sends.map((s) => s.body.to);
+    expect(destinations).toContain(extraPhone);
+    expect(destinations).toContain(extraPhone2);
+    expect(destinations).toContain(PHONE); // the customer ack
+  });
+
+  it('falls back to the legacy staff phone when no active staff are configured', async () => {
+    const fallbackPhone = '966500000030';
+    const t = await setup({ WA_TEST_RECIPIENT_ALLOWLIST: `${PHONE},${fallbackPhone}` });
+    await t.authorize();
+    const headers = staffHeaders();
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/r5-human-handoff',
+      headers,
+      payload: { enabled: true },
+    });
+    await t.app.inject({
+      method: 'PUT',
+      url: '/app-api/v1/agents/r5-human-handoff/settings',
+      headers,
+      payload: { staffPhone: `+${fallbackPhone}` },
+    });
+
+    await t.postMeta({
+      entry: [{
+        changes: [{
+          value: {
+            messages: [{
+              id: 'wamid.handoff-fallback',
+              from: PHONE,
+              type: 'text',
+              text: { body: 'please connect to human' },
+            }],
+          },
+        }],
+      }],
+    });
+    const sends = t.ff.calls.filter((c) => c.url.includes('/messages'));
+    expect(sends.map((s) => s.body.to)).toContain(fallbackPhone);
+  });
+
+  it('keeps an open handoff working when the handoff agent is toggled off mid-conversation', async () => {
+    const t = await setup();
+    await t.authorize();
+    const headers = staffHeaders();
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/r5-human-handoff',
+      headers,
+      payload: { enabled: true },
+    });
+    await t.postMeta({
+      entry: [{
+        changes: [{
+          value: {
+            messages: [{
+              id: 'wamid.open-handoff',
+              from: PHONE,
+              type: 'text',
+              text: { body: 'I need a human' },
+            }],
+          },
+        }],
+      }],
+    });
+    expect(t.repo.handoffs.size).toBe(1);
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/app-api/v1/agents/r5-human-handoff',
+      headers,
+      payload: { enabled: false },
+    });
+
+    await t.postMeta({
+      entry: [{
+        changes: [{
+          value: {
+            messages: [{
+              id: 'wamid.open-handoff-followup',
+              from: PHONE,
+              type: 'text',
+              text: { body: 'another follow up' },
+            }],
+          },
+        }],
+      }],
+    });
+    // Still one handoff, no new one; inbound message recorded on the existing conversation.
+    expect(t.repo.handoffs.size).toBe(1);
+    expect(
+      [...t.repo.conversationMessages.values()].some(
+        (m) => m.direction === 'inbound' && m.providerMessageId === 'wamid.open-handoff-followup',
+      ),
+    ).toBe(true);
+  });
+
   it('does not duplicate handoffs or customer/staff messages on webhook delivery and worker retry', async () => {
     const t = await setup();
     await t.authorize();
