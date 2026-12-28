@@ -1,5 +1,7 @@
 import type { CodService } from '../cod/service.js';
 import type { CartRecoveryService } from '../cart/recovery.js';
+import type { VoiceReply } from '../voice/reply.js';
+import { VOICE_FALLBACK_TEMPLATE } from '../voice/reply.js';
 import { codManifest } from '../cod/manifest.js';
 import { HUMAN_HANDOFF_AGENT_ID } from '../agents/handoff.js';
 import { THANK_YOU_AGENT_ID, THANK_YOU_MESSAGE } from '../agents/templates.js';
@@ -22,14 +24,13 @@ import {
 
 const TEXT_REPLY =
   'شكراً لرسالتك. للتحدث مع أحد موظفي المتجر، أرسل كلمة "موظف".\n\nThank you for your message. To speak with store staff, reply "human".';
-const VOICE_REPLY =
-  'استلمنا رسالتك الصوتية. للتحدث مع أحد موظفي المتجر، أرسل كلمة "موظف".\n\nWe received your voice message. To speak with store staff, reply "human".';
 
 export interface HandlerDeps {
   repo: Repo;
   crypto: FieldCrypto;
   cod: CodService;
   cartRecovery: CartRecoveryService;
+  voiceReply: VoiceReply;
   /** Every minute: due COD reminders and timeouts, and approved actions that wait too long. */
   sweep: () => Promise<void>;
   tokens: TokenManager;
@@ -346,7 +347,7 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
         continue;
       }
 
-      await sendConversationMessage(d, context, `bot:reply:${audio.messageId}`, 'bot', 'text', VOICE_REPLY);
+      await handleVoiceReply(d, context, audio.messageId, transcribedText);
     } catch (err: unknown) {
       d.log.error(
         { messageId: audio.messageId, errorName: err instanceof Error ? err.name : 'UnknownError' },
@@ -396,6 +397,46 @@ async function handleMeta(d: HandlerDeps, body: unknown): Promise<void> {
       );
     }
   }
+}
+
+/**
+ * Replies to a voice note using the R6 LLM. Safety path: a state-change request or an
+ * LLM refusal creates a handoff and a fixed acknowledgement is sent. Budget exhaustion or
+ * any failure falls back to the fixed template.
+ */
+async function handleVoiceReply(
+  d: HandlerDeps,
+  context: InboundContext,
+  sourceMessageId: string,
+  transcript: string,
+): Promise<void> {
+  const store = await d.repo.getStoreByMerchant(d.demoStoreId);
+  const storeName = store?.sallaMerchantId ?? 'our store';
+  const history = await d.repo.listConversationMessages(context.storeId, context.conversationId, 5);
+  const decision = await d.voiceReply.generate(
+    {
+      storeId: context.storeId,
+      conversationId: context.conversationId,
+      storeName,
+      question: transcript,
+      catalogSummary: '',
+      shopperHash: d.crypto.hashPhone(context.phone),
+    },
+    history,
+  );
+  if (decision.kind === 'reply') {
+    await sendConversationMessage(d, context, `bot:reply:${sourceMessageId}`, 'bot', 'text', decision.text);
+    return;
+  }
+  if (decision.kind === 'handoff_state_change') {
+    await requestHumanHandoff(d, context, sourceMessageId, transcript);
+    return;
+  }
+  if (decision.kind === 'handoff_refusal') {
+    await requestHumanHandoff(d, context, sourceMessageId, transcript);
+    return;
+  }
+  await sendConversationMessage(d, context, `bot:reply:${sourceMessageId}`, 'bot', 'text', VOICE_FALLBACK_TEMPLATE);
 }
 
 /** Transcribes a persisted voice note and stores the text in the conversation thread. */
@@ -486,6 +527,7 @@ async function requestHumanHandoff(
     return;
   }
   if (!agent?.enabled) {
+    d.log.info({ storeId: context.storeId }, 'handoff disabled for store, skipping creation');
     await sendHandoffFallback(
       d,
       context,
@@ -651,18 +693,32 @@ async function handleHandoffNotification(
       await d.repo.finishHandoffNotification(handoffId, 'skipped');
       return;
     }
-    const phoneEnc = await d.repo.getHandoffStaffPhoneEnc(storeId);
-    if (!phoneEnc) {
+    const recipients = await resolveHandoffRecipients(d, storeId);
+    if (recipients.length === 0) {
       await d.repo.finishHandoffNotification(handoffId, 'skipped');
       return;
     }
-    const staffPhone = d.crypto.decrypt(phoneEnc);
-    await d.actions.sendText(
-      { storeId, agentId: HUMAN_HANDOFF_AGENT_ID, target: `handoff:${handoffId}` },
-      staffPhone,
-      `New customer handoff #${handoffId} is available in the Fareeq store inbox.`,
+    const body = `New customer handoff #${handoffId} is available in the Fareeq store inbox.`;
+    const results = await Promise.all(
+      recipients.map(async (phone) => {
+        try {
+          await d.actions.sendText(
+            { storeId, agentId: HUMAN_HANDOFF_AGENT_ID, target: `handoff:${handoffId}` },
+            phone,
+            body,
+          );
+          return true;
+        } catch (err: unknown) {
+          d.log.warn(
+            { handoffId, storeId, errorName: err instanceof Error ? err.name : 'UnknownError' },
+            'failed to notify one handoff staff recipient',
+          );
+          return false;
+        }
+      }),
     );
-    await d.repo.finishHandoffNotification(handoffId, 'sent');
+    const anySent = results.some((ok) => ok);
+    await d.repo.finishHandoffNotification(handoffId, anySent ? 'sent' : 'failed');
   } catch (err: unknown) {
     await d.repo.finishHandoffNotification(handoffId, 'failed');
     d.log.error(
@@ -670,4 +726,23 @@ async function handleHandoffNotification(
       'failed to notify configured handoff staff recipient',
     );
   }
+}
+
+/**
+ * Returns the WhatsApp numbers to notify for a handoff. Prefers the dynamic
+ * staff roster. Falls back to the legacy single-number setting and logs that
+ * no staff were configured so an operator can fix it.
+ */
+async function resolveHandoffRecipients(d: HandlerDeps, storeId: number): Promise<string[]> {
+  const staff = await d.repo.listHandoffStaff(storeId);
+  if (staff.length > 0) {
+    return staff.map((row) => d.crypto.decrypt(row.waNumberEnc));
+  }
+  const phoneEnc = await d.repo.getHandoffStaffPhoneEnc(storeId);
+  if (!phoneEnc) {
+    d.log.info({ storeId }, 'no staff configured, handoff notification skipped');
+    return [];
+  }
+  d.log.info({ storeId }, 'no staff configured, using store number');
+  return [d.crypto.decrypt(phoneEnc)];
 }
