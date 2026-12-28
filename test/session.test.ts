@@ -1,7 +1,7 @@
 // Dashboard login: Salla's embedded page token is verified at Salla's OAuth2
-// token-info endpoint, then swapped for our own session. The login route is
-// exempt from the App API auth middleware (see src/app.ts), so the exchange
-// is possible without a prior session.
+// user-info endpoint (GET + Bearer), then swapped for our own session. The login
+// route is exempt from the App API auth middleware (see src/app.ts), so the
+// exchange is possible without a prior session.
 import { describe, expect, it } from 'vitest';
 import { SESSION_TTL_SECONDS, SessionSigner } from '../src/api/session.js';
 import { buildApp, buildServices } from '../src/app.js';
@@ -11,23 +11,22 @@ import { DEMO, fakeFetch, json, KEY_A, KEY_B, silentLog, staffHeaders, testConfi
 
 const inOneHourSec = () => Math.floor(Date.now() / 1000) + 3_600;
 
-// Salla's token-info returns a flat OAuth2 claim set: merchant_id, user_id,
-// app_id, exp (unix seconds). Overrides let a single test tweak any claim.
-const accepted = (over: Record<string, unknown> = {}) =>
-  json({
-    active: true,
-    merchant_id: Number(DEMO),
-    user_id: 987,
-    app_id: 'app-1',
-    exp: inOneHourSec(),
-    scope: 'offline_access settings.read',
-    ...over,
-  });
+// Salla's oauth2/user/info returns `{data: {id: <user_id>, merchant: {id: <merchant_id>, ...}, ...}}`.
+// `over` is deep-merged into `data` so a single test can tweak merchant.id, add exp, etc.
+const acceptedData = (over: Record<string, unknown> = {}) => {
+  const { merchant: merchantOver, ...rest } = over as { merchant?: Record<string, unknown> } & Record<string, unknown>;
+  return {
+    id: 987,
+    merchant: { id: Number(DEMO), ...(merchantOver ?? {}) },
+    ...rest,
+  };
+};
+const accepted = (over: Record<string, unknown> = {}) => json({ data: acceptedData(over) });
 
 async function setup(reply: () => Response | Promise<Response> = accepted, env: Record<string, string> = {}) {
   const cfg = testConfig(env);
   const repo = new MemoryRepo();
-  const ff = fakeFetch([{ match: (u) => u.includes('token/info'), reply }]);
+  const ff = fakeFetch([{ match: (u) => u.includes('user/info'), reply }]);
   const queue = new InlineQueue();
   const http = { fetchFn: ff.fn, sleep: async () => {} };
   const svc = buildServices(cfg, repo, silentLog(), queue, http);
@@ -48,17 +47,17 @@ async function setup(reply: () => Response | Promise<Response> = accepted, env: 
 }
 
 describe('Login', () => {
-  it('checks the token with Salla (Bearer header, no body) and returns a session that opens the dashboard', async () => {
+  it('checks the token with Salla (GET user/info, Bearer header, no body) and returns a session that opens the dashboard', async () => {
     const t = await setup();
     const res = await t.login();
     expect(res.statusCode).toBe(200);
     expect(t.ff.calls).toHaveLength(1);
     expect(t.ff.calls[0]).toMatchObject({
-      method: 'POST',
-      url: 'https://accounts.salla.test/oauth2/token/info',
+      method: 'GET',
+      url: 'https://accounts.salla.test/oauth2/user/info',
     });
     expect(t.ff.calls[0]!.headers.authorization).toBe('Bearer em_tok_1');
-    // No `s-source` header, and no body — the OAuth2 token-info endpoint doesn't take them.
+    // No `s-source` header, and no body — user/info is a GET with only the Bearer header.
     expect(t.ff.calls[0]!.headers).not.toHaveProperty('s-source');
     expect(t.ff.calls[0]!.body).toBeUndefined();
     expect((await t.get(`Bearer ${res.json().session}`)).statusCode).toBe(200);
@@ -74,16 +73,32 @@ describe('Login', () => {
 
   it.each([
     ['Salla refuses the token', () => json({ error: 'invalid_token' }, 401), 401],
-    ['Salla answers 200 with active false', () => accepted({ active: false }), 401],
-    ['the token has expired', () => accepted({ exp: Math.floor(Date.now() / 1000) - 60 }), 401],
-    ['the expiry is unreadable', () => accepted({ exp: 'soon' }), 401],
-    ['the token belongs to another store', () => accepted({ merchant_id: 999 }), 403],
-    ['the token was issued for another app', () => accepted({ app_id: 'different-app' }), 401],
+    ['Salla answers 200 with success false', () => json({ success: false, data: {} }), 401],
+    ['the token has expired (when exp is present)', () => accepted({ exp: Math.floor(Date.now() / 1000) - 60 }), 401],
+    ['the expiry is unreadable (when exp is present)', () => accepted({ exp: 'soon' }), 401],
+    ['the token belongs to another store', () => accepted({ merchant: { id: 999 } }), 403],
+    ['the token was issued for another app (when app_id is present)', () => accepted({ app_id: 'different-app' }), 401],
     ['Salla is down', () => json({}, 503), 502],
   ])('refuses when %s', async (_name, reply, status) => {
     const res = await (await setup(reply)).login();
     expect(res.statusCode).toBe(status);
     expect(res.json()).not.toHaveProperty('session');
+  });
+
+  it('accepts a user/info response that omits exp (Salla user/info does not return one)', async () => {
+    // Prove the common production case works: no exp, no app_id, just {data:{id, merchant:{id}}}.
+    const t = await setup();
+    const res = await t.login();
+    expect(res.statusCode).toBe(200);
+    // `accepted()` without overrides has no exp and no app_id — this is the real user/info shape.
+    expect(res.json()).toHaveProperty('session');
+  });
+
+  it('still enforces app_id when Salla happens to include one', async () => {
+    const wrong = await setup(() => accepted({ app_id: 'different-app', exp: inOneHourSec() }));
+    expect((await wrong.login()).statusCode).toBe(401);
+    const right = await setup(() => accepted({ app_id: 'app-1', exp: inOneHourSec() }));
+    expect((await right.login()).statusCode).toBe(200);
   });
 
   it('refuses a malformed body/header with 400 (past auth), not 401, and does not call Salla', async () => {

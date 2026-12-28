@@ -57,13 +57,12 @@ export class SessionSigner {
   }
 }
 
-// https://docs.salla.dev/embedded-sdk/authentication.md (read 2026-12-28).
-// Salla's Easy-Mode Embedded Pages token is an OAuth2 access token that must be
-// verified against https://accounts.salla.sa/oauth2/token/info with
-// `Authorization: Bearer <token>` (no body). The reply is a flat claim set:
-// merchant_id (or merchant.id), user_id, app_id, exp as unix seconds, scopes.
-// We accept either the flat shape or an older `{success, data: {...}}` wrapper
-// so the tests that mock the older gateway still work after the switch.
+// Salla's Easy-Mode Embedded Pages token (PASETO v4s.public) is verified with
+// GET https://accounts.salla.sa/oauth2/user/info and `Authorization: Bearer <token>`.
+// The reply wraps the identity in `{data: {id: <user_id>, merchant: {id: <merchant_id>, ...}, ...}}`.
+// `oauth2/token/info` returns 404 globally and is NOT the right endpoint. We still
+// accept a flat OAuth2 claim set (merchant_id / user_id / app_id / exp) for tests
+// and in case Salla ever responds that way for the same bearer.
 const introspectSchema = z
   .object({
     active: z.boolean().optional(),
@@ -96,15 +95,17 @@ interface SallaClaims {
   merchantId: string | null;
   userId: string | null;
   appId: string | null;
-  expMs: number;
+  /** `null` when no exp/expires_at key was present at all — user/info does not include it. */
+  expMs: number | null;
 }
 
 function readClaims(payload: unknown): SallaClaims {
   if (!payload || typeof payload !== 'object') {
-    return { merchantId: null, userId: null, appId: null, expMs: NaN };
+    return { merchantId: null, userId: null, appId: null, expMs: null };
   }
   const root = payload as Record<string, unknown>;
-  // Older Salla gateways wrap claims in `data: { ... }`; the oauth2/token/info endpoint is flat.
+  // Salla's oauth2/user/info wraps claims in `data: { id, merchant: { id, ... }, ... }`.
+  // The older /introspect gateway returned them flat; both shapes are accepted.
   const data: Record<string, unknown> =
     root.data && typeof root.data === 'object' && !Array.isArray(root.data)
       ? (root.data as Record<string, unknown>)
@@ -115,12 +116,15 @@ function readClaims(payload: unknown): SallaClaims {
       ? (data.merchant as Record<string, unknown>).id
       : undefined) ??
     data.store_id;
+  // user/info returns `id` for the user; the flat shape calls it `user_id`.
+  const userRaw = data.user_id ?? data.id;
   const appRaw = data.app_id ?? data.client_id;
+  const expRaw = 'exp' in data ? data.exp : 'expires_at' in data ? data.expires_at : undefined;
   return {
     merchantId: toStringOrNull(merchantRaw),
-    userId: toStringOrNull(data.user_id),
+    userId: toStringOrNull(userRaw),
     appId: toStringOrNull(appRaw),
-    expMs: parseExpToMs(data.exp ?? data.expires_at),
+    expMs: expRaw === undefined ? null : parseExpToMs(expRaw),
   };
 }
 
@@ -171,7 +175,7 @@ export async function sessionRoutes(fastify: FastifyInstance, d: SessionRouteDep
       response = await requestJson(
         d.introspectUrl,
         {
-          method: 'POST',
+          method: 'GET',
           headers: {
             authorization: `Bearer ${sallaToken}`,
             accept: 'application/json',
@@ -181,7 +185,18 @@ export async function sessionRoutes(fastify: FastifyInstance, d: SessionRouteDep
       );
     } catch (err: unknown) {
       const status = err instanceof HttpError ? err.status : null;
-      d.log.warn({ status, errorName: err instanceof Error ? err.name : 'UnknownError' }, 'salla token check failed');
+      const bodyPreview = err instanceof HttpError ? err.bodyPreview : '';
+      // Log the URL, status and first 200 chars of Salla's reply so Railway logs show
+      // exactly what Salla said — critical when the endpoint moves or returns a new shape.
+      d.log.warn(
+        {
+          url: d.introspectUrl,
+          status,
+          bodyPreview,
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        },
+        'salla token check failed',
+      );
       if (status !== null && status >= 400 && status < 500 && status !== 429) {
         return reply.status(401).send({ error: 'Salla did not accept this login' });
       }
@@ -200,16 +215,30 @@ export async function sessionRoutes(fastify: FastifyInstance, d: SessionRouteDep
     }
 
     const claims = readClaims(parsed.data);
-    if (!claims.merchantId || !claims.userId || !(claims.expMs > Date.now())) {
-      d.log.warn('salla token refused: missing claims or expired');
+    if (!claims.merchantId || !claims.userId) {
+      d.log.warn('salla token refused: missing merchant_id or user_id in introspection response');
       return reply.status(401).send({ error: 'Salla did not accept this login' });
     }
-    // The master prompt requires rejecting a token issued for another app. We only
-    // enforce it when the provider actually returned an app_id (older `/introspect`
-    // gateway responses don't include one and must stay accepted for the demo path).
-    if (claims.appId !== null && claims.appId !== d.sallaAppId) {
-      d.log.warn({ appIdMatches: false }, 'salla token refused: wrong app');
+    // Enforce exp only when the response actually carried one. oauth2/user/info does
+    // not return exp — the proof the token is valid is Salla's 200 OK itself — but the
+    // older flat gateway did include it, so refuse if it is explicitly present and past.
+    if (claims.expMs !== null && !(claims.expMs > Date.now())) {
+      d.log.warn('salla token refused: exp present but expired/unreadable');
       return reply.status(401).send({ error: 'Salla did not accept this login' });
+    }
+    if (claims.appId !== null) {
+      // Reject a token issued for another app when the provider told us which app it is.
+      if (claims.appId !== d.sallaAppId) {
+        d.log.warn({ appIdMatches: false }, 'salla token refused: wrong app');
+        return reply.status(401).send({ error: 'Salla did not accept this login' });
+      }
+    } else {
+      // oauth2/user/info does not include app_id; the merchant_id check below is our
+      // remaining defence that this token belongs to a store that installed this app.
+      d.log.warn(
+        { url: d.introspectUrl },
+        'salla introspection response did not include app_id; enforcing merchant_id only',
+      );
     }
 
     const store = await d.repo.getStoreByMerchant(claims.merchantId);

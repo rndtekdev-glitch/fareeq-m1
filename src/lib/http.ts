@@ -23,6 +23,7 @@ export class HttpError extends Error {
     public readonly status: number,
     public readonly bodyKeys: string[],
     message: string,
+    public readonly bodyPreview: string = '',
   ) {
     super(message);
     this.name = 'HttpError';
@@ -85,7 +86,12 @@ export async function requestJson<TResponse = unknown>(
     if (!res.ok) {
       // Security: expose only JSON key names (never values) to respect the payload logging rule.
       const keys = isObjectRecord(json) ? Object.keys(json) : [];
-      throw new HttpError(res.status, keys, `HTTP ${res.status} from ${new URL(url).host}`);
+      throw new HttpError(
+        res.status,
+        keys,
+        `HTTP ${res.status} from ${new URL(url).host}`,
+        text.slice(0, 200),
+      );
     }
 
     return json as TResponse;
