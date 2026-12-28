@@ -14,7 +14,7 @@ item,section,title,status,evidence,notes
 13,c,Run approved actions once,done,test/approvals.test.ts; test/db.test.ts; real API and worker run with a stand-in Salla,Not yet run with live Salla (item 14). The order is not read again before the action
 14,c,Live run on the demo store,blocked,docs/15-live-run.md (prepared; not run),"Waiting for Awais: Railway login, SALLA_APP_ID, fresh Meta token, test phone, yes to deploy"
 15,d,Claude API for intent and replies,todo,,Needs a Claude API key
-16,d,R6 merchant voice with real data,todo,,
+16,d,R6 voice reply via Groq chat,done,test/voice-reply.test.ts; migration 013,"v1 reply working: Groq chat (fast then big), per-store VOICE_DAILY_TOKEN_BUDGET, same-language rule, <=80 words, state-change requests queued for approval with voice flag, prompt-injection refusal routes to handoff"
 17,d,R2 cart recovery,done,test/cart-recovery.test.ts; migration 012,"v1 safe: off by default. Per-store cart_recovery_enabled, env CART_RECOVERY_KILL_SWITCH, +30 min delay with Riyadh quiet hours defer, PDPL marketing consent, one message per cart (cart_recovery_sent_at)"
 18,d,R4 simple revenue,todo,,
 19,d,Mark v2 items in the dashboard,partial,docs/14-roadmap-and-status.md,Roadmap done; dashboard not changed
@@ -24,3 +24,4 @@ item,section,title,status,evidence,notes
 23,e,Replace local voice library,todo,,
 24,e,"Production mode, alerts, backups",todo,,Needs CEO approval
 25,e,Meta Business Verification,external,,Awais to start
+26,d,R5 handoff v1: dynamic staff + runtime toggle,done,test/flow.e2e.test.ts (staff CRUD; multi-staff notification; legacy fallback; mid-conversation toggle); migration 014,"Merchant manages staff list from the dashboard (CRUD under /agents/r5-human-handoff/staff). Notifications go to every active staff; falls back to legacy staffPhone when empty. When the agent is paused no new handoff or notification is created; existing open handoffs keep working."

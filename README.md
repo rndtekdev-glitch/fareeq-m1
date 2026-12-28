@@ -36,7 +36,7 @@ Capability	What it does
 WhatsApp COD confirmation	A cash-on-delivery order on Salla triggers a WhatsApp message with Confirm and Cancel buttons. The customer's answer is synced back to the Salla order as a tag.
 Post-delivery thank-you	An enabled agent sends a thank-you when the order status becomes delivered (not completed). It adds a review request only when the store has saved a valid HTTPS review link; repeated delivery events for the same order do not send again.
 Voice AI (Arabic / English)	A customer's WhatsApp voice note is transcribed with Groq. Fareeq AI replies in Arabic or English.
-Human handoff	When enabled, a WhatsApp text request or voice-note handoff intent creates an encrypted conversation and handoff in PostgreSQL, queues an optional staff WhatsApp notification, and appears in the maintained `/inbox` page. Staff can claim, reply, and explicitly resolve; automation stays paused until resolution.
+Human handoff	When enabled, a WhatsApp text request or voice-note handoff intent creates an encrypted conversation and handoff in PostgreSQL, notifies every active staff member on the merchant-managed roster (or the legacy fallback number if empty), and appears in the maintained `/inbox` page. The merchant adds, renames, and deactivates staff from the dashboard. Staff can claim, reply, and explicitly resolve; automation stays paused until resolution. Toggling the agent off blocks new handoffs and notifications without removing existing open handoffs.
 
 Anything not listed above is not part of the tested product.
 
@@ -174,11 +174,11 @@ The transcript and the reply are saved. [CONFIRM] whether the audio file itself 
 Human handoff
 The worker stores inbound WhatsApp messages and customer/store identity encrypted in PostgreSQL. When the handoff agent is enabled, a handoff is persisted and its notification job is enqueued before the customer receives confirmation.
 Staff use `/inbox` to view the conversation, claim it, and reply over the existing WhatsApp Cloud API. While a handoff is pending or assigned, the bot does not send automated replies to that conversation. Staff must explicitly resolve it to return control to automation.
-Optional staff WhatsApp notifications are sent only to the store-configured number; the inbox remains the primary queue. The API serves the demo store only. Staff sign in through Salla, and each action records the Salla user ID.
+Staff WhatsApp notifications are sent to every active member on the per-store handoff staff roster (managed from the dashboard); if the roster is empty the legacy single staff number is used as a fallback. The inbox remains the primary queue. The API serves the demo store only. Staff sign in through Salla, and each action records the Salla user ID. When the handoff agent is paused from the dashboard, no new handoff or notification is created and the customer receives a clear paused message; existing open handoffs remain and can still be answered.
 
 Human handoff APIs (all under `/app-api/v1`, using the dashboard session from `POST /session`):
-`GET /handoffs`, `GET /handoffs/:id`, `POST /handoffs/:id/claim`, `POST /handoffs/:id/replies`, `POST /handoffs/:id/resolve`, and `GET/PUT /agents/r5-human-handoff/settings`.
-Migration `006_human_handoff.sql` seeds `r5-human-handoff` and creates the conversation, handoff, and encrypted-message tables.
+`GET /handoffs`, `GET /handoffs/:id`, `POST /handoffs/:id/claim`, `POST /handoffs/:id/replies`, `POST /handoffs/:id/resolve`, `GET/PUT /agents/r5-human-handoff/settings` (legacy fallback number), and the staff roster endpoints `GET/POST /agents/r5-human-handoff/staff`, `PATCH/DELETE /agents/r5-human-handoff/staff/:id`.
+Migration `006_human_handoff.sql` seeds `r5-human-handoff` and creates the conversation, handoff, and encrypted-message tables. Migration `014_handoff_staff.sql` adds the per-store staff roster (`handoff_staff`) used for notifications.
 
 Full diagrams are in the Technical Architecture & End-to-End Data Flow document.
 

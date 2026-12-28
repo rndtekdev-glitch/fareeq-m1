@@ -125,6 +125,9 @@ Migrations currently in the repo:
 9. `migrations/009_cod_open_flows_index.sql`
 10. `migrations/010_agent_action_audit.sql`
 11. `migrations/011_run_approved_actions.sql`
+12. `migrations/012_cart_recovery.sql`
+13. `migrations/013_voice_llm_usage.sql`
+14. `migrations/014_handoff_staff.sql`
 
 ---
 
@@ -329,9 +332,24 @@ Human handoff endpoints (they need the same session as the dashboard):
 - `POST /app-api/v1/approvals/:id/decide` with `decision`: `approved` or `rejected`
 - `POST /app-api/v1/staff-call-list/cod/:id/resolve` with `outcome`: `confirmed` or `cancel_requested`. It tags the Salla order
 - `POST /app-api/v1/staff-call-list/approval/:id/dismiss` to remove an expired approval
-- `GET/PUT /app-api/v1/agents/r5-human-handoff/settings` to read or set the optional staff WhatsApp recipient
+- `GET/PUT /app-api/v1/agents/r5-human-handoff/settings` to read or set the legacy single staff WhatsApp recipient (fallback)
 
-Staff actions record the signed-in Salla user, for example `salla:987654`. Staff notifications use the existing WhatsApp integration and are sent only to a configured, allowlisted number. Migration `006_human_handoff.sql` creates the persisted conversation and handoff schema.
+#### Staff management
+
+Each store keeps a roster of staff members who receive the handoff alert on WhatsApp. The roster lives in the `handoff_staff` table (migration `014_handoff_staff.sql`); name and number are encrypted at rest and the lookup hash uses the same keyed hash as customer phones. The merchant manages the roster from the handoff inbox page (Staff section):
+
+- `GET /app-api/v1/agents/r5-human-handoff/staff` — list active staff
+- `POST /app-api/v1/agents/r5-human-handoff/staff` with `{ name, waNumber, role? }` — add staff (idempotent on `waNumber`: a deactivated row with the same number is reactivated)
+- `PATCH /app-api/v1/agents/r5-human-handoff/staff/:id` with any of `name`, `waNumber`, `role` — edit staff
+- `DELETE /app-api/v1/agents/r5-human-handoff/staff/:id` — soft deactivate; the row stays for audit
+
+When a handoff is created, every active staff member receives the WhatsApp alert. If the list is empty the handoff falls back to the legacy single `staffPhone` setting and logs "no staff configured, using store number"; if neither is set the notification is "skipped" and the inbox remains the queue of record. All staff writes are audited with the signed-in Salla user (`handoff.staff.create`, `handoff.staff.update`, `handoff.staff.deactivate`).
+
+#### Runtime enablement
+
+When the Human Handoff agent is paused from the dashboard, no new handoff is created and no notification is sent for subsequent inbound messages; the customer receives a clear "Human handoff is paused" reply and the server logs "handoff disabled for store". Pending or assigned handoffs created before the pause stay in the inbox; staff can still reply and resolve them. Inbound customer messages continue to be stored on the conversation thread while the agent is paused.
+
+Staff actions record the signed-in Salla user, for example `salla:987654`. Staff notifications use the existing WhatsApp integration and are sent only to a configured, allowlisted number. Migration `006_human_handoff.sql` creates the persisted conversation and handoff schema; migration `014_handoff_staff.sql` adds the per-store staff roster.
 
 Press Ctrl+C to stop the API and worker. The Postgres container remains running.
 
