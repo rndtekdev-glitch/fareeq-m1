@@ -2,6 +2,7 @@
 // user-info endpoint (GET + Bearer), then swapped for our own session. The login
 // route is exempt from the App API auth middleware (see src/app.ts), so the
 // exchange is possible without a prior session.
+import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { SESSION_TTL_SECONDS, SessionSigner } from '../src/api/session.js';
 import { buildApp, buildServices } from '../src/app.js';
@@ -10,6 +11,18 @@ import { InlineQueue } from '../src/queue/queue.js';
 import { DEMO, fakeFetch, json, KEY_A, KEY_B, silentLog, staffHeaders, testConfig } from './helpers.js';
 
 const inOneHourSec = () => Math.floor(Date.now() / 1000) + 3_600;
+
+/**
+ * Crafts a Salla-shaped PASETO v4 public token with a JSON payload the handler can decode.
+ * The 64 "signature" bytes are random — the handler does NOT verify the signature (see the
+ * TEMPORARY DEMO UNBLOCK notice in src/api/session.ts).
+ */
+function craftPasetoV4(payload: Record<string, unknown>, prefix: 'v4s.public.' | 'v4.public.' = 'v4s.public.'): string {
+  const payloadBytes = Buffer.from(JSON.stringify(payload), 'utf8');
+  const fakeSig = randomBytes(64);
+  const combined = Buffer.concat([payloadBytes, fakeSig]);
+  return prefix + combined.toString('base64url');
+}
 
 // Salla's oauth2/user/info returns `{data: {id: <user_id>, merchant: {id: <merchant_id>, ...}, ...}}`.
 // `over` is deep-merged into `data` so a single test can tweak merchant.id, add exp, etc.
@@ -128,6 +141,82 @@ describe('Login', () => {
     const res = await t.login({ token: long });
     expect(res.statusCode).toBe(200);
     expect(t.ff.calls[0]!.headers.authorization).toBe(`Bearer ${long}`);
+  });
+});
+
+// TEMPORARY DEMO PATH: PASETO v4 tokens are decoded locally WITHOUT signature verification
+// because we don't yet know Salla's introspection endpoint for the v4s.public key prefix.
+// See the TEMPORARY DEMO UNBLOCK notice in src/api/session.ts.
+describe('Login (PASETO v4 demo path)', () => {
+  it('decodes a v4s.public token locally, skips the Salla HTTP call, and issues a session for an installed store', async () => {
+    const t = await setup();
+    const token = craftPasetoV4({ data: { id: 42, merchant: { id: Number(DEMO), username: 'demo-shop' } } });
+    const res = await t.loginHeader(token);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toHaveProperty('session');
+    // The PASETO branch MUST NOT call Salla's user/info endpoint.
+    expect(t.ff.calls).toHaveLength(0);
+    expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:42', action: 'dashboard.login' });
+  });
+
+  it('also accepts the v4.public. prefix and the flat merchant_id/user_id shape', async () => {
+    const t = await setup();
+    const token = craftPasetoV4({ merchant_id: Number(DEMO), user_id: 99 }, 'v4.public.');
+    const res = await t.login({ token });
+    expect(res.statusCode).toBe(200);
+    expect(t.ff.calls).toHaveLength(0);
+    expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:99' });
+  });
+
+  it('returns 403 "Install the app" when the merchant_id in the payload is for a store that has not installed the app', async () => {
+    const t = await setup();
+    const token = craftPasetoV4({ data: { merchant: { id: 999_000 }, id: 1 } });
+    const res = await t.loginHeader(token);
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toMatchObject({ error: 'Install the app on your Salla store first' });
+    expect(t.ff.calls).toHaveLength(0);
+  });
+
+  it('returns 400 when the PASETO payload has no merchant_id of any kind', async () => {
+    const t = await setup();
+    const token = craftPasetoV4({ data: { id: 1, something_else: true } });
+    const res = await t.loginHeader(token);
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: 'Salla token payload missing merchant_id' });
+    expect(t.ff.calls).toHaveLength(0);
+  });
+
+  it('returns 400 when the PASETO payload is unparseable (empty payload part, junk bytes, or too many dot segments)', async () => {
+    const t = await setup();
+    const junk = Buffer.from('not json at all just text').toString('base64url');
+    for (const bad of [
+      'v4s.public.', // empty payload part
+      'v4s.public.AAAA', // decodes to 3 bytes — no JSON possible
+      'v4s.public.' + junk + '.footer', // valid 4-part shape, payload bytes aren't JSON
+      'v4s.public.' + junk + '.f1.f2', // 5 dot-separated parts — outside the v4 public layout
+    ]) {
+      const res = await t.loginHeader(bad);
+      expect(res.statusCode, `token: ${bad.slice(0, 48)}…`).toBe(400);
+    }
+    // None of these made it to the Salla user/info HTTP call.
+    expect(t.ff.calls).toHaveLength(0);
+  });
+
+  it('does NOT shortcut non-PASETO tokens — they still go through the Salla user/info HTTP path', async () => {
+    const t = await setup();
+    const res = await t.login({ token: 'em_tok_1' }); // no v4(s).public. prefix
+    expect(res.statusCode).toBe(200);
+    expect(t.ff.calls).toHaveLength(1);
+    expect(t.ff.calls[0]!.url).toBe('https://accounts.salla.test/oauth2/user/info');
+  });
+
+  it('issues a session that opens the dashboard on protected routes', async () => {
+    const t = await setup();
+    const token = craftPasetoV4({ data: { id: 42, merchant: { id: Number(DEMO) } } });
+    const login = await t.loginHeader(token);
+    const session = login.json().session as string;
+    const dash = await t.get(`Bearer ${session}`);
+    expect(dash.statusCode).toBe(200);
   });
 });
 
