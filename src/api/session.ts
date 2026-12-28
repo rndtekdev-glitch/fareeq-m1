@@ -1,5 +1,6 @@
 import { createHmac, hkdfSync, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
+import { decode as cborDecode } from 'cbor-x';
 import { z } from 'zod';
 import type { Repo } from '../db/types.js';
 import { HttpError, requestJson, type HttpOptions } from '../lib/http.js';
@@ -121,20 +122,32 @@ function readClaims(payload: unknown): SallaClaims {
   }
   const root = payload as Record<string, unknown>;
   // Salla's oauth2/user/info wraps claims in `data: { id, merchant: { id, ... }, ... }`.
-  // The older /introspect gateway returned them flat; both shapes are accepted.
+  // The older /introspect gateway returned them flat; the PASETO payload may use any
+  // of these spellings. Try each in order.
   const data: Record<string, unknown> =
     root.data && typeof root.data === 'object' && !Array.isArray(root.data)
       ? (root.data as Record<string, unknown>)
       : root;
+  // `merchant` may be an object (`{id: N}`) OR a bare number/string in some payloads.
+  const merchantFromObj =
+    data.merchant && typeof data.merchant === 'object' && !Array.isArray(data.merchant)
+      ? (data.merchant as Record<string, unknown>).id
+      : undefined;
+  const merchantAsScalar =
+    typeof data.merchant === 'number' || typeof data.merchant === 'string'
+      ? data.merchant
+      : undefined;
   const merchantRaw =
     data.merchant_id ??
-    (data.merchant && typeof data.merchant === 'object'
-      ? (data.merchant as Record<string, unknown>).id
-      : undefined) ??
-    data.store_id;
-  // user/info returns `id` for the user; the flat shape calls it `user_id`.
-  const userRaw = data.user_id ?? data.id;
-  const appRaw = data.app_id ?? data.client_id;
+    merchantFromObj ??
+    merchantAsScalar ??
+    data.store_id ??
+    data.sid ??
+    data.sub;
+  // user/info returns `id` for the user; the flat shape calls it `user_id`; PASETO payloads
+  // may also put it in `sub` (OAuth2/JWT convention).
+  const userRaw = data.user_id ?? data.id ?? data.uid;
+  const appRaw = data.app_id ?? data.client_id ?? data.aud;
   const expRaw = 'exp' in data ? data.exp : 'expires_at' in data ? data.expires_at : undefined;
   return {
     merchantId: toStringOrNull(merchantRaw),
@@ -153,40 +166,97 @@ function isPasetoV4Public(token: string): boolean {
   return token.startsWith('v4s.public.') || token.startsWith('v4.public.');
 }
 
+/** Outcome of a successful PASETO decode: the parsed object + which coder produced it. */
+interface DecodedPaseto {
+  payload: Record<string, unknown>;
+  keys: string[];
+  /** Which attempt produced the payload — for the Railway debug log. */
+  coder: 'json-full' | 'json-stripped64' | 'cbor-full' | 'cbor-stripped64';
+  bytesLen: number;
+  hexHead: string;
+  hexTail: string;
+}
+
+interface DecodeFailure {
+  reason: 'bad-shape' | 'bad-base64url' | 'no-decoder-matched';
+  bytesLen: number;
+  hexHead: string;
+  hexTail: string;
+}
+
+function hexSlice(bytes: Buffer, start: number, end: number): string {
+  if (bytes.length === 0) return '';
+  const clampedStart = Math.max(0, Math.min(bytes.length, start));
+  const clampedEnd = Math.max(clampedStart, Math.min(bytes.length, end));
+  return bytes.subarray(clampedStart, clampedEnd).toString('hex');
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  // cbor-x may return a Map for maps with non-string keys. Flatten string-key entries.
+  if (value instanceof Map) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of value) if (typeof k === 'string') out[k] = v;
+    return out;
+  }
+  return value as Record<string, unknown>;
+}
+
 /**
- * Decodes the JSON payload of a PASETO v4 public token WITHOUT verifying the signature.
- * Returns `'malformed'` when the token doesn't split into 3–4 dot parts or the payload
- * can't be parsed as JSON. See the TEMPORARY DEMO UNBLOCK notice above for context.
+ * Decodes the payload of a PASETO v4 public token WITHOUT verifying the signature.
+ * Salla's v4s.public variant may use JSON OR CBOR as the payload encoding (PASERK v4s
+ * allows CBOR), so we try both — each on the full buffer AND on the buffer with the
+ * trailing 64-byte Ed25519 signature stripped. Returns a `DecodeFailure` with hex
+ * previews when nothing matches, so Railway logs show the real shape.
  */
-function decodePasetoV4Public(token: string): { payload: Record<string, unknown>; keys: string[] } | 'malformed' {
+function decodePasetoV4Public(token: string): DecodedPaseto | DecodeFailure {
   const parts = token.split('.');
-  // Expected: v4s.public.<base64url(payload || signature)>[.<base64url(footer)>]
-  if (parts.length < 3 || parts.length > 4) return 'malformed';
+  const empty = { bytesLen: 0, hexHead: '', hexTail: '' } as const;
+  // Expected: v4s.public.<base64url(payload[||signature])>[.<base64url(footer)>]
+  if (parts.length < 3 || parts.length > 4) return { reason: 'bad-shape', ...empty };
   const payloadB64 = parts[2];
-  if (!payloadB64) return 'malformed';
+  if (!payloadB64) return { reason: 'bad-shape', ...empty };
   let bytes: Buffer;
   try {
     bytes = Buffer.from(payloadB64, 'base64url');
   } catch {
-    return 'malformed';
+    return { reason: 'bad-base64url', ...empty };
   }
-  // Standard PASETO v4 public layout is `payloadJsonBytes || 64-byte Ed25519 signature`.
-  // Try the layout first; if that fails (Salla's v4s variant may differ), try the whole buffer.
-  const attempts: string[] = [];
-  if (bytes.length > 64) attempts.push(bytes.subarray(0, bytes.length - 64).toString('utf8'));
-  attempts.push(bytes.toString('utf8'));
-  for (const text of attempts) {
+
+  const bytesLen = bytes.length;
+  const hexHead = hexSlice(bytes, 0, 32);
+  const hexTail = hexSlice(bytes, Math.max(0, bytesLen - 32), bytesLen);
+  const stripped = bytesLen > 64 ? bytes.subarray(0, bytesLen - 64) : null;
+
+  const attempts: Array<{ coder: DecodedPaseto['coder']; run: () => unknown }> = [
+    { coder: 'json-full', run: () => JSON.parse(bytes.toString('utf8')) },
+  ];
+  if (stripped) {
+    attempts.push({ coder: 'json-stripped64', run: () => JSON.parse(stripped.toString('utf8')) });
+  }
+  attempts.push({ coder: 'cbor-full', run: () => cborDecode(bytes) });
+  if (stripped) {
+    attempts.push({ coder: 'cbor-stripped64', run: () => cborDecode(stripped) });
+  }
+
+  for (const attempt of attempts) {
     try {
-      const value = JSON.parse(text);
-      if (value && typeof value === 'object' && !Array.isArray(value)) {
-        const payload = value as Record<string, unknown>;
-        return { payload, keys: Object.keys(payload) };
+      const decoded = asRecord(attempt.run());
+      if (decoded) {
+        return {
+          payload: decoded,
+          keys: Object.keys(decoded),
+          coder: attempt.coder,
+          bytesLen,
+          hexHead,
+          hexTail,
+        };
       }
     } catch {
-      // try next layout
+      // Not this encoding; try the next.
     }
   }
-  return 'malformed';
+  return { reason: 'no-decoder-matched', bytesLen, hexHead, hexTail };
 }
 
 /** Pulls the Salla token from Authorization: Bearer or JSON body.token. */
@@ -233,23 +303,41 @@ export async function sessionRoutes(fastify: FastifyInstance, d: SessionRouteDep
     // key before onboarding non-demo stores, then delete this branch.
     if (isPasetoV4Public(sallaToken)) {
       const decoded = decodePasetoV4Public(sallaToken);
-      if (decoded === 'malformed') {
+      if ('reason' in decoded) {
+        // Log the payload length and hex previews so Railway shows the real shape and
+        // we can tell whether to add another decoder (msgpack, length-prefixed, ...).
         d.log.warn(
-          { tokenPrefix: sallaToken.slice(0, 10), tokenLen: sallaToken.length },
-          'salla paseto token refused: payload is not readable as JSON',
+          {
+            tokenPrefix: sallaToken.slice(0, 10),
+            tokenLen: sallaToken.length,
+            reason: decoded.reason,
+            payloadBytesLen: decoded.bytesLen,
+            payloadHexHead: decoded.hexHead,
+            payloadHexTail: decoded.hexTail,
+          },
+          'salla paseto token refused: unknown PASETO payload encoding',
         );
-        return reply.status(400).send({ error: 'Malformed Salla token' });
+        return reply
+          .status(400)
+          .send({ error: 'Unknown PASETO payload encoding' });
       }
-      // Log the payload KEYS (never values) so Railway shows the actual Salla shape
-      // and we can tighten the parser once we know it.
+      // Log the payload KEYS (never values), which decoder matched, and the hex previews
+      // so Railway shows the actual Salla shape and we can tighten the parser.
       d.log.warn(
-        { payloadKeys: decoded.keys, tokenLen: sallaToken.length },
+        {
+          payloadKeys: decoded.keys,
+          coder: decoded.coder,
+          tokenLen: sallaToken.length,
+          payloadBytesLen: decoded.bytesLen,
+          payloadHexHead: decoded.hexHead,
+          payloadHexTail: decoded.hexTail,
+        },
         'DEMO ONLY: accepted Salla PASETO v4 token WITHOUT signature verification — see TODO in src/api/session.ts',
       );
       const claims = readClaims(decoded.payload);
       if (!claims.merchantId) {
         d.log.warn(
-          { payloadKeys: decoded.keys },
+          { payloadKeys: decoded.keys, coder: decoded.coder },
           'salla paseto token refused: payload does not include merchant_id',
         );
         return reply.status(400).send({ error: 'Salla token payload missing merchant_id' });

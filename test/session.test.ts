@@ -3,6 +3,7 @@
 // route is exempt from the App API auth middleware (see src/app.ts), so the
 // exchange is possible without a prior session.
 import { randomBytes } from 'node:crypto';
+import { encode as cborEncode } from 'cbor-x';
 import { describe, expect, it } from 'vitest';
 import { SESSION_TTL_SECONDS, SessionSigner } from '../src/api/session.js';
 import { buildApp, buildServices } from '../src/app.js';
@@ -19,6 +20,14 @@ const inOneHourSec = () => Math.floor(Date.now() / 1000) + 3_600;
  */
 function craftPasetoV4(payload: Record<string, unknown>, prefix: 'v4s.public.' | 'v4.public.' = 'v4s.public.'): string {
   const payloadBytes = Buffer.from(JSON.stringify(payload), 'utf8');
+  const fakeSig = randomBytes(64);
+  const combined = Buffer.concat([payloadBytes, fakeSig]);
+  return prefix + combined.toString('base64url');
+}
+
+/** Same as craftPasetoV4 but the payload is CBOR-encoded, which is what Salla's v4s.public may use. */
+function craftPasetoV4Cbor(payload: Record<string, unknown>, prefix: 'v4s.public.' | 'v4.public.' = 'v4s.public.'): string {
+  const payloadBytes = Buffer.from(cborEncode(payload));
   const fakeSig = randomBytes(64);
   const combined = Buffer.concat([payloadBytes, fakeSig]);
   return prefix + combined.toString('base64url');
@@ -168,6 +177,35 @@ describe('Login (PASETO v4 demo path)', () => {
     expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:99' });
   });
 
+  it('decodes a CBOR-encoded PASETO payload (Salla v4s.public may use CBOR per PASERK v4s)', async () => {
+    const t = await setup();
+    const token = craftPasetoV4Cbor({ data: { merchant: { id: Number(DEMO) }, id: 7 } });
+    const res = await t.loginHeader(token);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toHaveProperty('session');
+    expect(t.ff.calls).toHaveLength(0);
+    expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:7', action: 'dashboard.login' });
+  });
+
+  it('reads a CBOR payload where `merchant` is a bare number instead of a `{id}` object', async () => {
+    // readClaims now accepts data.merchant as a scalar in addition to {id: ...}.
+    const t = await setup();
+    const token = craftPasetoV4Cbor({ data: { merchant: Number(DEMO), id: 11 } });
+    const res = await t.loginHeader(token);
+    expect(res.statusCode).toBe(200);
+    expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:11' });
+  });
+
+  it('reads a CBOR payload where the only merchant hint is `sub` or `store_id`', async () => {
+    const t = await setup();
+    const viaSub = await t.loginHeader(craftPasetoV4Cbor({ sub: Number(DEMO), uid: 'u-1' }));
+    expect(viaSub.statusCode).toBe(200);
+    expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:u-1' });
+    const viaStoreId = await t.loginHeader(craftPasetoV4Cbor({ store_id: Number(DEMO), id: 22 }));
+    expect(viaStoreId.statusCode).toBe(200);
+    expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:22' });
+  });
+
   it('returns 403 "Install the app" when the merchant_id in the payload is for a store that has not installed the app', async () => {
     const t = await setup();
     const token = craftPasetoV4({ data: { merchant: { id: 999_000 }, id: 1 } });
@@ -186,14 +224,16 @@ describe('Login (PASETO v4 demo path)', () => {
     expect(t.ff.calls).toHaveLength(0);
   });
 
-  it('returns 400 when the PASETO payload is unparseable (empty payload part, junk bytes, or too many dot segments)', async () => {
+  it('returns 400 when no decoder matches the PASETO payload (empty payload part, pure text bytes, or too many dot segments)', async () => {
     const t = await setup();
-    const junk = Buffer.from('not json at all just text').toString('base64url');
+    // Payloads that no decoder in the chain (JSON full/stripped, CBOR full/stripped) accepts.
+    // "not json at all just text" is UTF-8 printable text — not valid JSON, and the leading byte 0x6e
+    // decodes under CBOR as a short text string, not a map, so asRecord filters it out.
+    const noDecoderBytes = Buffer.from('not json at all just text').toString('base64url');
     for (const bad of [
       'v4s.public.', // empty payload part
-      'v4s.public.AAAA', // decodes to 3 bytes — no JSON possible
-      'v4s.public.' + junk + '.footer', // valid 4-part shape, payload bytes aren't JSON
-      'v4s.public.' + junk + '.f1.f2', // 5 dot-separated parts — outside the v4 public layout
+      'v4s.public.' + noDecoderBytes + '.footer', // valid 4-part shape, payload matches no decoder
+      'v4s.public.' + noDecoderBytes + '.f1.f2', // 5 dot-separated parts — outside the v4 public layout
     ]) {
       const res = await t.loginHeader(bad);
       expect(res.statusCode, `token: ${bad.slice(0, 48)}…`).toBe(400);
