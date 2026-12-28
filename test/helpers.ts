@@ -12,7 +12,7 @@ export function testEnv(over: Record<string, string> = {}): NodeJS.ProcessEnv {
   return {
     APP_MODE: 'test', DEMO_STORE_ID: DEMO, WA_TEST_RECIPIENT_ALLOWLIST: PHONE,
     DATABASE_URL: 'postgres://unused', FIELD_ENCRYPTION_KEY: KEY_A, PHONE_HASH_KEY: KEY_B,
-    SALLA_CLIENT_ID: 'cid', SALLA_CLIENT_SECRET: 'csecret', SALLA_WEBHOOK_SECRET: 'whsecret', SALLA_APP_ID: 'app-1', SALLA_INTROSPECT_URL: 'https://api.salla.test/introspect',
+    SALLA_CLIENT_ID: 'cid', SALLA_CLIENT_SECRET: 'csecret', SALLA_WEBHOOK_SECRET: 'whsecret', SALLA_APP_ID: 'app-1', SALLA_INTROSPECT_URL: 'https://accounts.salla.test/oauth2/token/info',
     SALLA_API_BASE: 'https://api.salla.test/admin/v2', SALLA_OAUTH_TOKEN_URL: 'https://accounts.salla.test/oauth2/token',
     META_GRAPH_BASE: 'https://graph.meta.test/v23.0', META_APP_SECRET: 'appsecret', META_WEBHOOK_VERIFY_TOKEN: 'verifyme',
     WA_PHONE_NUMBER_ID: '111', WA_ACCESS_TOKEN: 'watoken', ...over,

@@ -26,7 +26,8 @@ const envSchema = z.object({
   SALLA_OAUTH_TOKEN_URL: z.string().url().default('https://accounts.salla.sa/oauth2/token'),
   /** App ID from the Partner Portal. Without it, nobody can sign in to the dashboard. */
   SALLA_APP_ID: z.string().trim().default(''),
-  SALLA_INTROSPECT_URL: z.string().url().default('https://api.salla.dev/exchange-authority/v1/introspect'),
+  /** OAuth2 token-info endpoint for Easy-Mode embedded page tokens. */
+  SALLA_INTROSPECT_URL: z.string().url().default('https://accounts.salla.sa/oauth2/token/info'),
   COD_CONFIRMED_TAG: z.string().default('COD-confirmed'),
   COD_CANCEL_REQUESTED_TAG: z.string().default('COD-cancel-requested'),
   COD_CONFIRMED_STATUS_SLUG: z

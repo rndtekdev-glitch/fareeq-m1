@@ -1,4 +1,7 @@
-// Dashboard login: Salla's page token is checked with Salla, then swapped for our own session.
+// Dashboard login: Salla's embedded page token is verified at Salla's OAuth2
+// token-info endpoint, then swapped for our own session. The login route is
+// exempt from the App API auth middleware (see src/app.ts), so the exchange
+// is possible without a prior session.
 import { describe, expect, it } from 'vitest';
 import { SESSION_TTL_SECONDS, SessionSigner } from '../src/api/session.js';
 import { buildApp, buildServices } from '../src/app.js';
@@ -6,14 +9,25 @@ import { MemoryRepo } from '../src/db/memoryRepo.js';
 import { InlineQueue } from '../src/queue/queue.js';
 import { DEMO, fakeFetch, json, KEY_A, KEY_B, silentLog, staffHeaders, testConfig } from './helpers.js';
 
-const inOneHour = () => new Date(Date.now() + 3_600_000).toISOString();
-const accepted = (over: object = {}) =>
-  json({ status: 200, success: true, data: { merchant_id: Number(DEMO), user_id: 987, exp: inOneHour(), ...over } });
+const inOneHourSec = () => Math.floor(Date.now() / 1000) + 3_600;
+
+// Salla's token-info returns a flat OAuth2 claim set: merchant_id, user_id,
+// app_id, exp (unix seconds). Overrides let a single test tweak any claim.
+const accepted = (over: Record<string, unknown> = {}) =>
+  json({
+    active: true,
+    merchant_id: Number(DEMO),
+    user_id: 987,
+    app_id: 'app-1',
+    exp: inOneHourSec(),
+    scope: 'offline_access settings.read',
+    ...over,
+  });
 
 async function setup(reply: () => Response | Promise<Response> = accepted, env: Record<string, string> = {}) {
   const cfg = testConfig(env);
   const repo = new MemoryRepo();
-  const ff = fakeFetch([{ match: (u) => u.includes('/introspect'), reply }]);
+  const ff = fakeFetch([{ match: (u) => u.includes('token/info'), reply }]);
   const queue = new InlineQueue();
   const http = { fetchFn: ff.fn, sleep: async () => {} };
   const svc = buildServices(cfg, repo, silentLog(), queue, http);
@@ -21,28 +35,50 @@ async function setup(reply: () => Response | Promise<Response> = accepted, env: 
   const store = await repo.upsertStore(DEMO);
   const login = (payload: object = { token: 'em_tok_1' }) =>
     app.inject({ method: 'POST', url: '/app-api/v1/session', payload });
+  const loginHeader = (sallaToken: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/app-api/v1/session',
+      payload: {},
+      headers: { authorization: `Bearer ${sallaToken}` },
+    });
   const get = (authorization?: string) =>
     app.inject({ method: 'GET', url: '/app-api/v1/dashboard', headers: authorization ? { authorization } : {} });
-  return { app, repo, store, ff, login, get };
+  return { app, repo, store, ff, login, loginHeader, get };
 }
 
 describe('Login', () => {
-  it('checks the token with Salla and returns a session that opens the dashboard', async () => {
+  it('checks the token with Salla (Bearer header, no body) and returns a session that opens the dashboard', async () => {
     const t = await setup();
     const res = await t.login();
     expect(res.statusCode).toBe(200);
     expect(t.ff.calls).toHaveLength(1);
-    expect(t.ff.calls[0]).toMatchObject({ method: 'POST', body: { token: 'em_tok_1' }, headers: { 's-source': 'app-1' } });
+    expect(t.ff.calls[0]).toMatchObject({
+      method: 'POST',
+      url: 'https://accounts.salla.test/oauth2/token/info',
+    });
+    expect(t.ff.calls[0]!.headers.authorization).toBe('Bearer em_tok_1');
+    // No `s-source` header, and no body — the OAuth2 token-info endpoint doesn't take them.
+    expect(t.ff.calls[0]!.headers).not.toHaveProperty('s-source');
+    expect(t.ff.calls[0]!.body).toBeUndefined();
     expect((await t.get(`Bearer ${res.json().session}`)).statusCode).toBe(200);
     expect(t.repo.audits.at(-1)).toMatchObject({ actor: 'salla:987', action: 'dashboard.login' });
   });
 
+  it('also accepts the Salla token via Authorization: Bearer on the login request', async () => {
+    const t = await setup();
+    const res = await t.loginHeader('em_tok_header');
+    expect(res.statusCode).toBe(200);
+    expect(t.ff.calls[0]!.headers.authorization).toBe('Bearer em_tok_header');
+  });
+
   it.each([
-    ['Salla refuses the token', () => json({ status: 401, success: false, error: { message: 'x', code: 0 } }, 401), 401],
-    ['Salla answers 200 with success false', () => json({ status: 401, success: false, error: {} }), 401],
-    ['the token has expired', () => accepted({ exp: '2020-01-01T00:00:00Z' }), 401],
+    ['Salla refuses the token', () => json({ error: 'invalid_token' }, 401), 401],
+    ['Salla answers 200 with active false', () => accepted({ active: false }), 401],
+    ['the token has expired', () => accepted({ exp: Math.floor(Date.now() / 1000) - 60 }), 401],
     ['the expiry is unreadable', () => accepted({ exp: 'soon' }), 401],
     ['the token belongs to another store', () => accepted({ merchant_id: 999 }), 403],
+    ['the token was issued for another app', () => accepted({ app_id: 'different-app' }), 401],
     ['Salla is down', () => json({}, 503), 502],
   ])('refuses when %s', async (_name, reply, status) => {
     const res = await (await setup(reply)).login();
@@ -50,14 +86,33 @@ describe('Login', () => {
     expect(res.json()).not.toHaveProperty('session');
   });
 
-  it('refuses a missing token, a missing app ID, and an uninstalled store', async () => {
-    expect((await (await setup()).login({})).statusCode).toBe(400);
+  it('refuses a malformed body/header with 400 (past auth), not 401, and does not call Salla', async () => {
+    const t = await setup();
+    const res = await t.login({});
+    expect(res.statusCode).toBe(400);
+    expect(t.ff.calls).toHaveLength(0);
+  });
+
+  it('refuses a missing app ID with 503 and never calls Salla', async () => {
     const noApp = await setup(accepted, { SALLA_APP_ID: '' });
     expect((await noApp.login()).statusCode).toBe(503);
     expect(noApp.ff.calls).toHaveLength(0);
+  });
+
+  it('refuses an uninstalled store with 403 and the install-first message', async () => {
     const gone = await setup();
     await gone.repo.setStoreStatus(gone.store.id, 'uninstalled');
-    expect((await gone.login()).statusCode).toBe(403);
+    const res = await gone.login();
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toMatchObject({ error: 'Install the app on your Salla store first' });
+  });
+
+  it('accepts a very long Salla JWT (above the old 4096-char clamp that was returning 400)', async () => {
+    const t = await setup();
+    const long = 'a'.repeat(6_000); // JWTs this long show up in the wild with extended scopes.
+    const res = await t.login({ token: long });
+    expect(res.statusCode).toBe(200);
+    expect(t.ff.calls[0]!.headers.authorization).toBe(`Bearer ${long}`);
   });
 });
 
@@ -71,6 +126,14 @@ describe('Session', () => {
       `Bearer ${new SessionSigner(KEY_B).issue(DEMO, '1')}`, `Bearer ${new SessionSigner(KEY_A).issue('999', '1')}`];
     for (const header of bad) expect((await t.get(header)).statusCode).toBe(401);
     expect((await t.get(`Bearer ${good}`)).statusCode).toBe(200);
+  });
+
+  it('refuses a raw Salla URL token on protected routes (401 — must be exchanged first)', async () => {
+    const t = await setup();
+    // Even a Salla token that WOULD be accepted by /session must not open the dashboard
+    // on its own: /dashboard requires the signed server session issued by the exchange.
+    const res = await t.get('Bearer em_tok_1');
+    expect(res.statusCode).toBe(401);
   });
 
   it('ends after one hour, and at once when the app is uninstalled', async () => {

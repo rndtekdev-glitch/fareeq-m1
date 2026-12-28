@@ -2,6 +2,9 @@
 
 ## Unreleased (branch `build/v1`)
 
+### Fixed
+- auth(embedded): Salla introspection-based session exchange. `POST /app-api/v1/session` now verifies the embedded page token at `https://accounts.salla.sa/oauth2/token/info` with `Authorization: Bearer <token>` (no body) — the documented OAuth2 Easy-Mode endpoint — instead of posting a JSON body with an `s-source` header to the old `exchange-authority` gateway. The response parser accepts the flat OAuth2 claim set (`merchant_id`, `user_id`, `app_id`, `exp` as unix seconds) and also tolerates the older `{success, data: {...}}` wrapper. The route now rejects tokens whose `app_id` doesn't match `SALLA_APP_ID`, accepts the Salla token either on the JSON body or as `Authorization: Bearer`, raises the body-length clamp from 4 KB to 16 KB (real Salla JWTs can exceed 4 KB, which was tripping the live 400), and returns 403 with "Install the app on your Salla store first" when the store isn't in our `stores` table.
+
 ### Added
 - R5 human handoff v1 complete: a dynamic staff roster managed from the dashboard (add, rename, deactivate), replacing the single hardcoded notification number. Every active staff member receives the handoff alert on WhatsApp. If no staff are configured the handoff falls back to the legacy per-store `staffPhone` setting and logs "no staff configured, using store number" (or "skipped" if neither is set).
 - R5 handoff runtime enablement: when the handoff agent is paused, the inbound webhook, voice intent and text intent paths skip handoff creation and notification, log "handoff disabled for store", and tell the customer handoff is paused. Pending/assigned handoffs created before the pause stay in the inbox; staff can still reply and resolve them, but no new ones are created.
