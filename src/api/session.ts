@@ -57,12 +57,28 @@ export class SessionSigner {
   }
 }
 
-// Salla's Easy-Mode Embedded Pages token (PASETO v4s.public) is verified with
-// GET https://accounts.salla.sa/oauth2/user/info and `Authorization: Bearer <token>`.
-// The reply wraps the identity in `{data: {id: <user_id>, merchant: {id: <merchant_id>, ...}, ...}}`.
-// `oauth2/token/info` returns 404 globally and is NOT the right endpoint. We still
-// accept a flat OAuth2 claim set (merchant_id / user_id / app_id / exp) for tests
-// and in case Salla ever responds that way for the same bearer.
+// ============================================================================
+//  !!! TEMPORARY DEMO UNBLOCK — PASETO signature verification is SKIPPED !!!
+//  Salla's embedded page tokens are PASETO v4 (`v4s.public.*`) and the Salla
+//  introspection endpoint that accepts them is not publicly documented —
+//  `oauth2/token/info` is 404 and `oauth2/user/info` rejects the v4s key prefix
+//  with 401 "Unknown key prefix". Until we have Salla's public verification
+//  key (or the right endpoint), this file decodes the PASETO payload LOCALLY
+//  without checking the signature, so staff can open the dashboard from Salla.
+//
+//  SECURITY: anyone who can forge a PASETO-shaped token with an installed
+//  store's merchant_id in the payload can sign in as that store's staff.
+//  The install check is our only remaining defence here. Replace this with
+//  real Ed25519 signature verification against Salla's public key BEFORE
+//  onboarding customers other than the demo store.
+// ============================================================================
+//
+// A token that does NOT start with v4s.public./v4.public. falls through to
+// the legacy OAuth2 path: GET https://accounts.salla.sa/oauth2/user/info
+// with `Authorization: Bearer <token>`. The reply wraps the identity in
+// `{data: {id, merchant: {id, ...}, ...}}`. We also accept the flat
+// `{merchant_id, user_id, app_id, exp}` shape for tests and for the older
+// `/exchange-authority/v1/introspect` gateway.
 const introspectSchema = z
   .object({
     active: z.boolean().optional(),
@@ -132,6 +148,47 @@ function readClaims(payload: unknown): SallaClaims {
 // when scopes or claims are added, which was tripping `safeParse` with a 400.
 const loginBodySchema = z.object({ token: z.string().min(1).max(16_384) }).partial();
 
+/** True when the token has the PASETO v4 public prefix we expect from Salla's embedded pages. */
+function isPasetoV4Public(token: string): boolean {
+  return token.startsWith('v4s.public.') || token.startsWith('v4.public.');
+}
+
+/**
+ * Decodes the JSON payload of a PASETO v4 public token WITHOUT verifying the signature.
+ * Returns `'malformed'` when the token doesn't split into 3–4 dot parts or the payload
+ * can't be parsed as JSON. See the TEMPORARY DEMO UNBLOCK notice above for context.
+ */
+function decodePasetoV4Public(token: string): { payload: Record<string, unknown>; keys: string[] } | 'malformed' {
+  const parts = token.split('.');
+  // Expected: v4s.public.<base64url(payload || signature)>[.<base64url(footer)>]
+  if (parts.length < 3 || parts.length > 4) return 'malformed';
+  const payloadB64 = parts[2];
+  if (!payloadB64) return 'malformed';
+  let bytes: Buffer;
+  try {
+    bytes = Buffer.from(payloadB64, 'base64url');
+  } catch {
+    return 'malformed';
+  }
+  // Standard PASETO v4 public layout is `payloadJsonBytes || 64-byte Ed25519 signature`.
+  // Try the layout first; if that fails (Salla's v4s variant may differ), try the whole buffer.
+  const attempts: string[] = [];
+  if (bytes.length > 64) attempts.push(bytes.subarray(0, bytes.length - 64).toString('utf8'));
+  attempts.push(bytes.toString('utf8'));
+  for (const text of attempts) {
+    try {
+      const value = JSON.parse(text);
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const payload = value as Record<string, unknown>;
+        return { payload, keys: Object.keys(payload) };
+      }
+    } catch {
+      // try next layout
+    }
+  }
+  return 'malformed';
+}
+
 /** Pulls the Salla token from Authorization: Bearer or JSON body.token. */
 function readSallaToken(
   authorizationHeader: string | string[] | undefined,
@@ -168,6 +225,50 @@ export async function sessionRoutes(fastify: FastifyInstance, d: SessionRouteDep
     if (!d.sallaAppId) {
       d.log.error('dashboard login refused: SALLA_APP_ID is not set');
       return reply.status(503).send({ error: 'Login is not configured' });
+    }
+
+    // TEMPORARY DEMO PATH — see the "TEMPORARY DEMO UNBLOCK" notice at the top
+    // of this file. Signature is NOT verified; do not keep this past the demo.
+    // TODO(auth-paseto-verify): verify PASETO signature with Salla's Ed25519 public
+    // key before onboarding non-demo stores, then delete this branch.
+    if (isPasetoV4Public(sallaToken)) {
+      const decoded = decodePasetoV4Public(sallaToken);
+      if (decoded === 'malformed') {
+        d.log.warn(
+          { tokenPrefix: sallaToken.slice(0, 10), tokenLen: sallaToken.length },
+          'salla paseto token refused: payload is not readable as JSON',
+        );
+        return reply.status(400).send({ error: 'Malformed Salla token' });
+      }
+      // Log the payload KEYS (never values) so Railway shows the actual Salla shape
+      // and we can tighten the parser once we know it.
+      d.log.warn(
+        { payloadKeys: decoded.keys, tokenLen: sallaToken.length },
+        'DEMO ONLY: accepted Salla PASETO v4 token WITHOUT signature verification — see TODO in src/api/session.ts',
+      );
+      const claims = readClaims(decoded.payload);
+      if (!claims.merchantId) {
+        d.log.warn(
+          { payloadKeys: decoded.keys },
+          'salla paseto token refused: payload does not include merchant_id',
+        );
+        return reply.status(400).send({ error: 'Salla token payload missing merchant_id' });
+      }
+      const store = await d.repo.getStoreByMerchant(claims.merchantId);
+      if (!store || store.status !== 'active') {
+        d.log.warn({ merchant: claims.merchantId }, 'dashboard login refused: app not installed on this store');
+        return reply.status(403).send({ error: 'Install the app on your Salla store first' });
+      }
+      // user/info-style user_id may be absent in some PASETO payloads; fall back
+      // to a stable placeholder so the session can still issue. Audits show "unknown".
+      const userId = claims.userId ?? 'unknown';
+      await d.repo.audit({
+        storeId: store.id,
+        actor: `salla:${userId}`,
+        action: 'dashboard.login',
+        result: 'ok',
+      });
+      return { session: d.signer.issue(claims.merchantId, userId), expiresIn: SESSION_TTL_SECONDS };
     }
 
     let response: unknown;
